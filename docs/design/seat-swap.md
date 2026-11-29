@@ -107,8 +107,13 @@ An account sitting in a vault item is not used by anyone, so the usage
 observed when it last left the lane still describes it. `switch` saves that
 reading (value and time) in the ledger, and `next` uses it for an account
 whose stored access token has expired (`usage: "last-known"`, with
-`observedAt`) until the weekly window it was taken in resets; a five-hour
-window that has reset since counts as empty. An account at or above the 97%
+`observedAt`). A window that has reset since the reading counts as empty: a
+weekly window moves on by whole weeks with 0% used, a five-hour window reads
+0%. This rests on the account not being used anywhere else while it is in the
+vault. A reading is dropped when its account enters the lane (the account in
+the lane is always asked directly, never judged by a saved reading), and an
+account that leaves the lane without a fresh reading keeps none, so it is
+unknown until it is observed again. An account at or above the 97%
 line, and an account with neither a fresh nor a saved reading, are never
 proposed. When nothing can be proposed, `next` and `switch --auto` return
 `no-candidate` (exit status 2). `switch --auto` switches to the proposal, or
@@ -129,8 +134,11 @@ reports `unchanged`. There is no background loop.
    token that expires later, the same subscription fields, no token shared
    with another stored account) **and** the profile endpoint, asked with the
    new access token, returns the outgoing account's UUID (or, when no UUID is
-   stored, its e-mail). Anything else, including a failed profile request, is
-   an *unexpected lane write*: the observed values are saved to quarantine
+   stored, its e-mail). A profile request that fails (network error, `429`,
+   `5xx`) or returns no identity is refused with `PROFILE_UNAVAILABLE`: nothing
+   has been written yet, nothing needs review, and the switch can be run again.
+   Anything else, including a profile naming another account, is an
+   *unexpected lane write*: the observed values are saved to quarantine
    items, the stored copy is left as it was, and the command stops. When a
    vault item is overwritten, its previous content is kept in
    `claude-rotator-seat:previous-<account>` (one generation).
@@ -156,7 +164,8 @@ reports `unchanged`. There is no background loop.
    `claudeAiOauth` alone is followed. A single refresh of an incoming account
    whose access token had expired is accepted on the same conditions as in
    step 2 (including the profile check) and saved to its vault item; any other
-   change is an unexpected lane write.
+   change is an unexpected lane write. Here, after the lane has been written,
+   a profile request that fails is also treated as an unexpected lane write.
 7. The ledger records the new owner, generation numbers (local counters, not
    server token generations) and the outgoing account's last usage.
 
@@ -178,6 +187,15 @@ waits for a few seconds and then refuses with `DISPLAY_LOCK_BUSY` before
 anything is written. While it holds the lock it creates nothing in the lane
 directory but its own temporary file and the lock directory.
 
+Seat swap remembers the modification time it last set. Right before each
+rename of the display file, and before releasing the lock, it checks that the
+directory still exists with that time and refreshes it. If a refresh failed,
+the directory is gone, or it carries another time, the lock is no longer its
+own: it stops with `DISPLAY_LOCK_LOST` without writing the display file, and
+it never removes a directory that carries another time. The journal records
+that the lock was held (with the process id), so that `resolve` can tell a
+lock this tool left behind from the official client's.
+
 ### Files and Keychain values
 
 All files are written to a temporary file in the same directory, fsynced,
@@ -195,8 +213,18 @@ client's own item may) as hexadecimal; such output is decoded when it is
 hexadecimal that decodes to JSON. Keychain failures are reported as
 `KEYCHAIN_FAILED`.
 
-A credential split across more than one Keychain item (`keychainOverflow`)
-is refused with `OVERFLOW_UNSUPPORTED`.
+A credential split across more than one Keychain item (a `keychainOverflow`
+marker at the top of the lane item or inside `claudeAiOauth`) is refused with
+`OVERFLOW_UNSUPPORTED`. The lane is checked for the marker at every read that
+decides something: before the switch, at the comparisons before the lane
+write, during the watch, at the final check, in `import` and in `resolve`.
+Before the lane write the command simply stops; after it, the observed lane is
+quarantined.
+
+A quarantine item holds the whole lane item as it was observed, not only
+`claudeAiOauth`: any other credentials the official client keeps in the same
+item (for example for MCP servers) are in it too. Treat quarantine items with
+the same care as the lane itself.
 
 ## Coexisting with the proxy
 
@@ -282,31 +310,49 @@ then switch again (the refresh is accepted after the profile check).
 `unreadable-journal`, `unreadable-ledger`, `review-required`, `locked`), the
 journal's stage, command and account, the account the ledger places in the
 lane, the accounts that need review, the quarantine items, the modification
-times of every item, and the `stateDir` lock's process id and whether that
-process is alive.
+times of every item, the `stateDir` lock's process id and whether that
+process is alive, the process id that wrote the journal (and whether it is
+alive) and whether it held the display file lock, and whether the display file
+lock exists, how old it is and whether it is stale (older than ten seconds).
 
 `seat resolve --lane-account <id> --apply` is for after a person has looked at
 that state. It reads the lane, asks the profile endpoint with the lane's
 access token whose account it is, and continues only if that is `<id>`
-(`IDENTITY_MISMATCH` otherwise; `EXPIRY_UNSAFE` if the lane's access token has
-expired, in which case ask a question in a session first). It then saves the
+(`IDENTITY_MISMATCH` otherwise; `PROFILE_UNAVAILABLE` if the server cannot be
+asked right now; `EXPIRY_UNSAFE` if the lane's access token has expired, in
+which case ask a question in a session first). It then saves the
 lane's login to `<id>`'s vault item (keeping the previous content), puts
 `<id>`'s identity in the display file if it shows another one, marks `<id>`
 as the lane account in the ledger, clears the review flags and finishes the
 journal. A `stateDir` lock is removed only when its process is gone
-(`LOCKED` otherwise). Quarantine items are kept and listed in the ledger;
+(`LOCKED` otherwise), and only the lock that was checked: it is renamed aside
+and removed only if it still holds what was read, so a lock another run took
+in between is put back. A display file lock is removed only when the
+unfinished journal records that this tool held it, the process that wrote the
+journal is gone, and the lock has not been refreshed for more than ten
+seconds; any other display file lock is waited for (`DISPLAY_LOCK_BUSY`).
+Quarantine items are kept and listed in the ledger;
 delete them with Keychain Access once you no longer need them.
 
 What the stage of an unfinished journal tells you:
 
 | Stage | State of the lane | What to do |
 |---|---|---|
-| `import-read`, `import-vault`, `import-commit` | Unchanged. The vault item of the account being imported may exist. | `resolve --lane-account <ledger's lane account>`; if the import was the first one (no ledger), delete the `stateDir` files and the new vault item and import again. |
-| `backup-outgoing`, `compare-lane`, `write-lane` | Still the outgoing account. | `resolve --lane-account <outgoing>`. |
+| `import-read`, `import-vault`, `import-commit` | Unchanged. The vault item of the account being imported may exist. | Not the first import: `resolve --lane-account <ledger's lane account>`, then, if `status` lists `claude-rotator-seat:<id>` for the account being imported, delete that item with Keychain Access and import it again (otherwise `import` refuses with `VAULT_OCCUPIED`). The first import (no ledger): delete the `stateDir` files and the new vault item and import again. |
+| `backup-outgoing`, `compare-lane` | Still the outgoing account. | `resolve --lane-account <outgoing>`. |
+| `write-lane` | The outgoing account, or already the incoming one if the stop came right after the lane write. | `resolve --lane-account <incoming>` first; if the server names another account (`IDENTITY_MISMATCH`), `resolve --lane-account <outgoing>`. |
 | `verify-lane`, `write-metadata` | Credential may already be the incoming account's; the display file may still show the outgoing one. | `status` shows the lane's modification time; run `resolve` with the account the server confirms (try the incoming one first). |
 | `watch-lane`, `commit-ledger` | The incoming account. | `resolve --lane-account <incoming>`. |
 | `quarantine`, `review-ledger` | Whatever was observed; the observed values are in quarantine items. | Check `/usage` in a session to see which account the lane holds, then `resolve` with it. |
 | `resolve`, `finish` | As named by the interrupted resolve or operation. | Run the same `resolve` again. |
+
+If `status` shows a display file lock and the journal says this tool held it
+(`journal.displayLockHeld`, with `journal.alive: false`), `resolve` removes it
+once it is stale. If the journal does not record it (the run stopped between
+taking the lock and its next journal entry), or the process is still alive,
+`resolve` waits for it and refuses with `DISPLAY_LOCK_BUSY`; make sure no
+official client is running and remove `.claude.json.lock` next to the display
+file by hand.
 
 If the lane holds a login that none of the vault items belongs to, or the
 ledger is unreadable, log in again with `/login` and start over with a new
@@ -343,7 +389,13 @@ ledger is unreadable, log in again with `/login` and start over with a new
   to be restored by hand (`/login`).
 - A saved usage reading is only as recent as the account's last stay in the
   lane. If someone uses that account elsewhere (another machine, the web), the
-  reading is too low until the account is observed again.
+  reading is too low until the account is observed again, and a window that
+  reset in the meantime is counted as empty although it may not be.
 - Whether macOS asks for Keychain access the first time `security` reads or
   updates an item depends on the item's access control and has not been
   verified on every system.
+- Values are written through `security -i`, whose input line length may be
+  limited. A large lane item (for example one that also holds credentials for
+  MCP servers) may fail to be written; the failure is detected when the value
+  is read back and the command stops. This has not been checked on a real
+  system.
