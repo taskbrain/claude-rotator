@@ -131,6 +131,13 @@ export async function runCli(argv = [], deps = {}) {
       return 0;
     }
 
+    // Seat swap is a separate mode, loaded only when asked for. It reads its
+    // own explicit config and never the proxy's config.json.
+    if (command === 'seat') {
+      const { runSeatCli } = await import('./seat-swap-cli.js');
+      return await (deps.runSeatCli || runSeatCli)(argv.slice(1), { env, write, error });
+    }
+
     if (command === 'credential-swap' && argv[1] === 'refresh-supervisor') {
       const apply = argv.length === 5 && argv[4] === '--apply';
       if ((argv.length !== 4 && !apply) || argv[2] !== '--config' || !argv[3]) {
@@ -366,6 +373,7 @@ export function helpText() {
   claude-rotator server
   claude-rotator credential-swap serve --config <path>
   claude-rotator credential-swap refresh-supervisor --config <path> [--apply]
+  claude-rotator seat status|import|switch|next [--config <path>] [--apply]
   claude-rotator status
   claude-rotator monitor
   claude-rotator switch <account>

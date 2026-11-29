@@ -1,0 +1,1240 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import * as filesystem from 'node:fs/promises';
+import { tmpdir, userInfo } from 'node:os';
+import { join, normalize, relative, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { claudeKeychainServiceName } from '../src/claude-keychain.js';
+import { runCli } from '../src/cli.js';
+import * as api from '../src/seat-swap.js';
+import * as stores from '../src/seat-swap-store.js';
+import * as safety from '../src/seat-swap-safety.js';
+import { runSeatCli } from '../src/seat-swap-cli.js';
+import { detectProxyEnv, officialLane, vaultService } from '../src/seat-swap-config.js';
+
+const QUARANTINE = 'claude-rotator-seat:quarantine-';
+const noSettings = async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); };
+
+// Every test works on a temporary home, temporary lane and in-memory store.
+// `laneMode` selects a configured directory (default), the official default
+// lane of the temporary home, or the temporary home's `.claude` directory.
+async function setup(t, { laneMode = 'dir' } = {}) {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'seat-swap-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  const state = join(root, 'state');
+  const alpha = join(root, 'alpha');
+  const beta = join(root, 'beta');
+  for (const dir of [home, state, alpha, beta]) await mkdir(dir, { mode: 0o700 });
+  const lane = laneMode === 'default' ? home : laneMode === 'claude-dir' ? join(home, '.claude') : join(root, 'lane');
+  if (lane !== home) await mkdir(lane, { mode: 0o700 });
+  const laneConfig = laneMode === 'default' ? {} : { configDir: lane };
+  const laneService = laneMode === 'default' ? 'Claude Code-credentials' : claudeKeychainServiceName(lane);
+  const now = 2_000_000_000_000;
+  // Credentials are constructed in memory; only display metadata goes to disk.
+  const marker = ['sk-ant-oat01', 'SENTINEL', randomUUID()].join('-');
+  const credential = (label, expiresAt = now + 7_200_000) => JSON.stringify({
+    claudeAiOauth: { accessToken: `${marker}-${label}`, refreshToken: `${marker}-refresh-${label}`, expiresAt },
+  });
+  const values = { alpha: credential('alpha'), beta: credential('beta') };
+  const metadata = label => ({ oauthAccount: { displayName: label, emailAddress: `${label}@example.test`, accountUuid: `uuid-${label}` }, keep: { nested: true } });
+  for (const [dir, label] of [[lane, 'alpha'], [alpha, 'alpha'], [beta, 'beta']]) {
+    await writeFile(join(dir, '.claude.json'), JSON.stringify(metadata(label)), { mode: 0o600 });
+  }
+  const services = {
+    lane: laneService,
+    source: { alpha: claudeKeychainServiceName(alpha), beta: claudeKeychainServiceName(beta) },
+    vault: { alpha: 'claude-rotator-seat:alpha', beta: 'claude-rotator-seat:beta' },
+  };
+  const config = {
+    authMode: 'seat-swap',
+    seatSwap: {
+      lane: laneConfig,
+      accounts: { alpha: { sourceDir: alpha }, beta: { sourceDir: beta } },
+      initialAccount: 'alpha', acct: 'trial-user', stateDir: state, acceptRefresh: false,
+    },
+  };
+  const seat = config.seatSwap;
+  const configPath = join(root, 'seat.json');
+  const env = { HOME: home, USER: 'trial-user' };
+  const store = new stores.MemoryStore();
+  store.seed(services.lane, values.alpha);
+  store.seed(services.source.alpha, values.alpha);
+  store.seed(services.source.beta, values.beta);
+  let clock = now;
+  const save = () => writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
+  await save();
+  const usage = new Map();
+  const fetchUsage = async token => {
+    const found = [...usage].find(([label]) => token.endsWith(`-${label}`) || token.includes(`-${label}-`));
+    if (!found) throw new Error('usage unavailable');
+    return found[1];
+  };
+  const run = (command, label, extra = {}) => api.runSeatOperation({
+    configPath, env, command, label, apply: true, storeFactory: () => store, home, readSettings: noSettings, fetchUsage,
+    now: () => clock, sleep: async ms => { clock += ms; }, testTiming: { watchMs: 20, pollMs: 5 }, ...extra,
+  });
+  const prepare = async () => { await run('import', 'alpha'); await run('import', 'beta'); };
+  const ledgerPath = join(state, 'ledger.json');
+  const logPath = join(state, 'events.jsonl');
+  const ledger = async () => JSON.parse(await readFile(ledgerPath, 'utf8'));
+  const laneValue = () => store.entries.get(services.lane).value;
+  const latest = new Map(Object.entries(values));
+  const latestRetained = label => [...store.entries].some(([service, item]) => {
+    if (service === services.lane || service.startsWith(QUARANTINE)) return item.value === latest.get(label);
+    if (!Object.values(services.vault).includes(service)) return false;
+    try { return JSON.parse(item.value).credential === latest.get(label); } catch { return false; }
+  });
+  const assertLatestPreserved = (labels = ['alpha', 'beta']) => {
+    for (const label of labels) assert.equal(latestRetained(label), true, `latest value retained for ${label}`);
+  };
+  const disk = async () => {
+    const result = [];
+    for (const dir of [state, lane]) {
+      for (const file of await readdir(dir)) {
+        if ((await lstat(join(dir, file))).isFile()) result.push(await readFile(join(dir, file), 'utf8'));
+      }
+    }
+    return result.join('\n');
+  };
+  const vaultEntry = label => JSON.parse(store.entries.get(services.vault[label]).value);
+  const setVault = (label, raw) => {
+    store.entries.get(services.vault[label]).value = JSON.stringify({ credential: raw, oauthAccount: metadata(label).oauthAccount });
+  };
+  return { root, home, lane, state, config, seat, configPath, env, store, values, marker, credential, services,
+    run, save, prepare, ledger, ledgerPath, logPath, laneValue, disk, now, metadata, latest, latestRetained,
+    assertLatestPreserved, usage, vaultEntry, setVault, setClock: value => { clock = value; }, clock: () => clock };
+}
+
+const quarantined = s => [...s.store.entries].filter(([service]) => service.startsWith(QUARANTINE));
+
+// --- enabling, configuration and paths ---------------------------------------
+
+for (const [field, below, boundary] of [['marginMs', 1_799_999, 1_800_000], ['watchMs', 59_999, 60_000], ['pollMs', 999, 1000]]) {
+  test(`seat CLI refuses ${field} below the fixed safety minimum before storage access`, async t => {
+    const s = await setup(t); const output = [];
+    s.seat[field] = below; await s.save();
+    const result = await runSeatCli(['import', '--account', 'alpha', '--config', s.configPath], {
+      env: s.env, run: options => s.run(options.command, options.label, { ...options }),
+      write: value => output.push(value), error: value => output.push(value),
+    });
+    assert.equal(result, 1);
+    assert.equal(output.some(line => JSON.parse(line).code === 'INVALID_CONFIG'), true);
+    assert.equal(s.store.calls.length, 0);
+    assert.deepEqual(await readdir(s.state), []);
+    s.seat[field] = boundary; await s.save();
+    assert.equal((await s.run('import', 'alpha', { apply: false })).dryRun, true);
+  });
+}
+
+test('short timing and home injection cannot be selected with CLI flags or the real-store path', async t => {
+  const s = await setup(t);
+  assert.equal(await runSeatCli(['status', '--test-timing', '1', '--config', s.configPath], {
+    env: s.env, write: () => {}, error: () => {},
+  }), 1);
+  await assert.rejects(s.run('status', undefined, { storeFactory: undefined }), { code: 'INVALID_CONFIG' });
+  await assert.rejects(api.runSeatOperation({ configPath: s.configPath, env: s.env, command: 'status', home: s.home }),
+    { code: 'INVALID_CONFIG' });
+});
+
+test('proxy mode, a missing authMode and a missing config do nothing', async t => {
+  const s = await setup(t);
+  for (const mode of ['proxy', undefined]) {
+    s.config.authMode = mode; await s.save();
+    for (const [command, label] of [['status'], ['import', 'alpha'], ['switch', 'beta'], ['next']]) {
+      await assert.rejects(s.run(command, label), { code: 'DISABLED' });
+    }
+  }
+  s.config.authMode = 'something-else'; await s.save();
+  await assert.rejects(s.run('status'), { code: 'INVALID_CONFIG' });
+  await assert.rejects(s.run('status', undefined, { configPath: undefined }), { code: 'CONFIG_REQUIRED' });
+  assert.equal(s.store.calls.length, 0);
+  assert.deepEqual(await readdir(s.state), []);
+});
+
+test('the seat CLI reads the config path from the environment when no flag is given', async t => {
+  const s = await setup(t);
+  const seen = [];
+  const env = { ...s.env, CLAUDE_ROTATOR_SEAT_CONFIG: s.configPath };
+  assert.equal(await runSeatCli(['status'], { env, run: async options => { seen.push(options.configPath); return {}; },
+    write: () => {}, error: () => {} }), 0);
+  assert.equal(await runSeatCli(['status', '--config', '/elsewhere.json'], { env, run: async options => { seen.push(options.configPath); return {}; },
+    write: () => {}, error: () => {} }), 0);
+  assert.deepEqual(seen, [s.configPath, '/elsewhere.json']);
+});
+
+test('claude-rotator seat is dispatched to the seat CLI only', async t => {
+  const calls = [];
+  const code = await runCli(['seat', 'status', '--config', '/x.json'], {
+    env: {}, write: () => {}, error: () => {},
+    runSeatCli: async (args, options) => { calls.push({ args, env: options.env }); return 0; },
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(calls, [{ args: ['status', '--config', '/x.json'], env: {} }]);
+});
+
+test('disabled operation refuses through the CLI without storage access or writes', async t => {
+  const s = await setup(t);
+  s.config.authMode = 'proxy'; await s.save();
+  const output = [];
+  const result = await runSeatCli(['import', '--account', 'alpha', '--apply', '--config', s.configPath], {
+    env: s.env, run: options => s.run(options.command, options.label, options),
+    write: value => output.push(value), error: value => output.push(value),
+  });
+  assert.equal(result, 1);
+  assert.equal(JSON.parse(output[0]).code, 'DISABLED');
+  assert.equal(s.store.calls.length, 0);
+  assert.deepEqual(await readdir(s.state), []);
+});
+
+test('dry run returns only a value-free plan and never creates state or reads credentials', async t => {
+  const s = await setup(t);
+  for (const [command, label, extra] of [['import', 'alpha', {}], ['switch', 'beta', {}], ['next', undefined, {}], ['switch', undefined, { auto: true }]]) {
+    const result = await s.run(command, label, { apply: false, ...extra });
+    assert.equal(result.dryRun, true);
+    assert.equal(JSON.stringify(result).includes(s.marker), false);
+  }
+  assert.deepEqual(await readdir(s.state), []);
+  assert.equal(s.store.calls.length, 0);
+});
+
+const invalidCases = {
+  'source in the lane': s => { s.seat.accounts.beta = { sourceDir: s.lane }; },
+  'duplicate source': s => { s.seat.accounts.beta = { sourceDir: s.seat.accounts.alpha.sourceDir }; },
+  'lane source for a non-initial account': s => { s.seat.accounts.beta = { source: 'lane' }; },
+  'missing USER': s => { delete s.env.USER; },
+  'mismatched USER': s => { s.env.USER = 'different-user'; },
+  'HOME different from the user home': s => { s.env.HOME = s.root; },
+  'lane below the official config tree': async s => {
+    const dir = join(s.home, '.claude', 'nested'); await mkdir(dir, { recursive: true });
+    s.seat.lane = { configDir: dir };
+  },
+  'lane inside the proxy config tree': async s => {
+    const dir = join(s.home, '.config', 'claude-rotator', 'lane'); await mkdir(dir, { recursive: true });
+    s.seat.lane = { configDir: dir };
+  },
+  'source inside the official config tree': async s => {
+    const dir = join(s.home, '.claude', 'source'); await mkdir(dir, { recursive: true });
+    s.seat.accounts.beta = { sourceDir: dir };
+  },
+  'state inside the proxy config tree': s => { s.seat.stateDir = join(s.home, '.config', 'claude-rotator'); },
+  'state is the lane': s => { s.seat.stateDir = s.lane; },
+  'source display file linked to the home display file': async s => {
+    await rm(join(s.seat.accounts.alpha.sourceDir, '.claude.json'));
+    await symlink(join(s.home, '.claude.json'), join(s.seat.accounts.alpha.sourceDir, '.claude.json'));
+  },
+  'symlink directory': async s => {
+    const alias = join(s.root, 'alias'); await symlink(s.lane, alias);
+    s.seat.lane = { configDir: alias };
+  },
+  'symlink lane metadata': async s => {
+    await rm(join(s.lane, '.claude.json')); await symlink(join(s.home, '.claude.json'), join(s.lane, '.claude.json'));
+  },
+  'home as a configured lane': s => { s.seat.lane = { configDir: s.home }; },
+  'relative directory': s => { s.seat.lane.configDir = 'relative'; },
+  'unsafe account label': s => { s.seat.accounts['quarantine-1'] = { sourceDir: join(s.root, 'q') }; },
+  'single account': s => { delete s.seat.accounts.beta; },
+  'invalid margin': s => { s.seat.marginMs = 0; },
+  'invalid observation interval': s => { s.seat.pollMs = 0; },
+  'invalid selection order': s => { s.seat.selection = { order: 'fastest' }; },
+  'non-boolean acceptRefresh': s => { s.seat.acceptRefresh = 'yes'; },
+};
+for (const [name, change] of Object.entries(invalidCases)) {
+  test(`validation refuses ${name} before storage access or writes`, async t => {
+    const s = await setup(t);
+    await change(s); await s.save();
+    await assert.rejects(s.run('import', 'alpha'));
+    assert.equal(s.store.calls.length, 0);
+    assert.deepEqual(await readdir(s.state), []);
+  });
+}
+
+test('acceptRefresh is on unless the config turns it off', async t => {
+  const s = await setup(t);
+  delete s.seat.acceptRefresh; await s.save(); await s.prepare(); await s.run('switch', 'beta');
+  const refreshed = s.credential('beta-refreshed', s.now + 9_000_000);
+  s.latest.set('beta', refreshed); s.store.seed(s.services.lane, refreshed);
+  assert.equal((await s.run('switch', 'alpha')).status, 'switched');
+  assert.equal(s.vaultEntry('beta').credential, refreshed);
+});
+
+// --- official lanes ---------------------------------------------------------
+
+function spyFs(s) {
+  const touched = [];
+  const fs = Object.fromEntries(['lstat', 'realpath', 'open', 'rename', 'unlink'].map(method => [method, async (...args) => {
+    touched.push(resolve(String(args[0])));
+    if (method === 'rename') touched.push(resolve(String(args[1])));
+    return filesystem[method](...args);
+  }]));
+  return { fs, touched };
+}
+
+test('the default official lane is the home display file and the unsuffixed Keychain item', async t => {
+  const s = await setup(t, { laneMode: 'default' });
+  await mkdir(join(s.home, '.claude'), { mode: 0o700 });
+  await writeFile(join(s.home, '.claude', 'settings.json'), '{}', { mode: 0o600 });
+  const { fs, touched } = spyFs(s);
+  await s.run('import', 'alpha', { fs }); await s.run('import', 'beta', { fs });
+  for (const label of ['beta', 'alpha', 'beta']) {
+    assert.equal((await s.run('switch', label, { fs })).status, 'switched');
+    assert.equal(s.laneValue(), s.values[label]);
+    assert.deepEqual(JSON.parse(await readFile(join(s.home, '.claude.json'), 'utf8')), s.metadata(label));
+  }
+  assert.equal(s.store.calls.some(call => call.service === 'Claude Code-credentials'), true);
+  // Nothing below ~/.claude was reached; in the home only the display file
+  // and this tool's own temporary files were.
+  assert.equal(touched.some(path => path === join(s.home, '.claude') || path.startsWith(join(s.home, '.claude') + '/')), false);
+  const inHome = touched.filter(path => path.startsWith(s.home + '/'));
+  assert.equal(inHome.every(path => path === join(s.home, '.claude.json') || /\/\.claude-rotator-seat-[0-9a-f-]{36}\.tmp$/.test(path)), true);
+  assert.deepEqual((await readdir(s.home)).sort(), ['.claude', '.claude.json']);
+  assert.deepEqual(await readdir(join(s.home, '.claude')), ['settings.json']);
+  s.assertLatestPreserved();
+});
+
+test('a configuration directory of ~/.claude is an official lane, and nothing else in it is touched', async t => {
+  const s = await setup(t, { laneMode: 'claude-dir' });
+  await writeFile(join(s.lane, 'settings.json'), '{}', { mode: 0o600 });
+  const { fs, touched } = spyFs(s);
+  await s.run('import', 'alpha', { fs }); await s.run('import', 'beta', { fs });
+  assert.equal((await s.run('switch', 'beta', { fs })).status, 'switched');
+  assert.equal(s.services.lane, claudeKeychainServiceName(join(s.home, '.claude')));
+  assert.equal(s.laneValue(), s.values.beta);
+  const allowed = path => path === s.lane || path === join(s.lane, '.claude.json')
+    || /\/\.claude-rotator-seat-[0-9a-f-]{36}\.tmp$/.test(path);
+  assert.equal(touched.filter(path => path.startsWith(s.lane + '/') || path === s.lane).every(allowed), true);
+  assert.deepEqual((await readdir(s.lane)).sort(), ['.claude.json', 'settings.json']);
+  const files = safety.createFileAccess(s.env, { home: s.home, lane: officialLane(s.lane, s.home) });
+  assert.throws(() => files.check(join(s.lane, 'settings.json')), { code: 'UNSAFE_PATH' });
+  assert.throws(() => files.check(join(s.lane, 'projects', 'x.jsonl')), { code: 'UNSAFE_PATH' });
+  assert.throws(() => files.check(join(s.home, '.claude.json')), { code: 'UNSAFE_PATH' });
+});
+
+test('the lane exception allows only the configured display file and this tool\'s temporary files', async t => {
+  const s = await setup(t);
+  const home = s.home;
+  const lane = officialLane(null, home);
+  const files = safety.createFileAccess(s.env, { home, lane });
+  assert.equal(files.check(join(home, '.claude.json')), join(home, '.claude.json'));
+  assert.equal(files.check(join(home, `.claude-rotator-seat-${randomUUID()}.tmp`)).startsWith(home), true);
+  for (const path of [join(home, '.claude'), join(home, '.claude', 'settings.json'), join(home, '.claude', '.claude.json'),
+    join(home, '.config', 'claude-rotator', 'config.json'), join(userInfo().homedir, '.claude.json'),
+    join(home, '.claude', `.claude-rotator-seat-${randomUUID()}.tmp`)]) {
+    assert.throws(() => files.check(path), { code: 'UNSAFE_PATH' }, path);
+  }
+  // Without an enabled lane the display file is protected like the rest.
+  assert.throws(() => safety.createFileAccess(s.env, { home }).check(join(home, '.claude.json')), { code: 'UNSAFE_PATH' });
+});
+
+test('a replaced display file keeps its permission bits', async t => {
+  const s = await setup(t);
+  await chmod(join(s.lane, '.claude.json'), 0o644);
+  await s.prepare(); await s.run('switch', 'beta');
+  assert.equal((await lstat(join(s.lane, '.claude.json'))).mode & 0o777, 0o644);
+});
+
+// --- namespaces -------------------------------------------------------------
+
+test('vault items never share a name with proxy accounts or official items', () => {
+  for (const id of ['a', 'current', 'claude-rotator', 'Claude', 'x_1', 'A-b']) {
+    const name = vaultService(id);
+    assert.equal(name, `claude-rotator-seat:${id}`);
+    assert.equal(name.startsWith('claude-rotator:'), false);
+    assert.notEqual(name, `claude-rotator:${id}`);
+    assert.equal(name.startsWith('Claude Code-credentials'), false);
+  }
+  assert.throws(() => vaultService('quarantine-1'), { code: 'INVALID_CONFIG' });
+  assert.throws(() => vaultService('a:b'), { code: 'INVALID_CONFIG' });
+  for (const service of ['claude-rotator:a', 'claude-rotator-seat:a:b', 'other', 'Claude Code-credentials-XYZ']) {
+    assert.throws(() => stores.writeRequest(service, 'user', 'x'), { code: 'INVALID_CONFIG' });
+  }
+  assert.doesNotThrow(() => stores.writeRequest('claude-rotator-seat:a', 'user', 'x'));
+});
+
+test('every store item a switch touches is a lane, source, vault or quarantine item', async t => {
+  const s = await setup(t); await s.prepare();
+  await s.run('switch', 'beta'); await s.run('status');
+  const allowed = new Set([s.services.lane, ...Object.values(s.services.source), ...Object.values(s.services.vault)]);
+  for (const call of s.store.calls) assert.equal(allowed.has(call.service) || call.service.startsWith(QUARANTINE), true, call.service);
+  assert.equal(s.store.calls.some(call => call.service.startsWith('claude-rotator:')), false);
+});
+
+// --- proxy environment ------------------------------------------------------
+
+test('a proxy override in settings.json or the environment refuses import and switch before storage access', async t => {
+  const s = await setup(t); await s.prepare(); s.store.calls.length = 0;
+  const withProxy = async () => JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:1', ANTHROPIC_AUTH_TOKEN: s.marker } });
+  await assert.rejects(s.run('switch', 'beta', { readSettings: withProxy }), { code: 'PROXY_ENV_ACTIVE' });
+  await assert.rejects(s.run('switch', 'beta', { env: { ...s.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:1' } }), { code: 'PROXY_ENV_ACTIVE' });
+  await assert.rejects(s.run('switch', 'beta', { readSettings: async () => '{not json' }), { code: 'PROXY_ENV_ACTIVE' });
+  assert.equal(s.store.calls.length, 0);
+  const status = await s.run('status', undefined, { readSettings: withProxy });
+  assert.equal(status.proxyEnv.active, true);
+  assert.deepEqual(status.proxyEnv.settings, ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN']);
+  assert.equal(JSON.stringify(status).includes(s.marker), false);
+  assert.equal(JSON.stringify(status).includes('127.0.0.1'), false);
+  const plan = await s.run('switch', 'beta', { apply: false, readSettings: withProxy });
+  assert.equal(plan.proxyEnv.active, true);
+});
+
+test('proxy detection reads the lane settings file and reports key names only', async () => {
+  const read = [];
+  const lane = officialLane('/lane-dir', '/home-dir');
+  const result = await detectProxyEnv(lane, { CLAUDE_CODE_OAUTH_TOKEN: 'secret-value' }, {
+    readFile: async path => { read.push(path); return JSON.stringify({ env: { OTHER: '1' } }); },
+  });
+  assert.deepEqual(read, ['/lane-dir/settings.json']);
+  assert.deepEqual(result, { active: true, settings: [], environment: ['CLAUDE_CODE_OAUTH_TOKEN'] });
+  assert.equal((await detectProxyEnv(officialLane(null, '/home-dir'), {}, { readFile: noSettings })).active, false);
+  assert.equal(officialLane(null, '/home-dir').settingsPath, '/home-dir/.claude/settings.json');
+});
+
+// --- selection --------------------------------------------------------------
+
+const usageAt = (weekly, weeklyReset, five = 0.1, fiveReset = null) => ({
+  seven_day: { utilization: weekly, resets_at: new Date(weeklyReset).toISOString() },
+  five_hour: { utilization: five, resets_at: new Date(fiveReset ?? weeklyReset - 1).toISOString() },
+});
+
+test('next proposes by the proxy order: earliest weekly reset first among accounts with room', async t => {
+  const s = await setup(t); await s.prepare();
+  s.usage.set('alpha', usageAt(0.3, s.now + 3 * 86_400_000, 0.1, s.now + 3_600_000));
+  s.usage.set('beta', usageAt(0.5, s.now + 86_400_000, 0.1, s.now + 3_600_000));
+  const before = s.store.calls.length;
+  const result = await s.run('next');
+  assert.equal(result.status, 'proposal');
+  assert.equal(result.current, 'alpha');
+  assert.equal(result.proposed, 'beta');
+  assert.equal(result.switchNeeded, true);
+  assert.equal(s.store.calls.slice(before).some(call => call.operation === 'write'), false);
+  assert.equal(JSON.stringify(result).includes(s.marker), false);
+  assert.equal((await s.ledger()).laneAccount, 'alpha');
+});
+
+test('next never proposes an account at the limit or with unknown usage', async t => {
+  const s = await setup(t); await s.prepare();
+  s.usage.set('alpha', usageAt(0.3, s.now + 3 * 86_400_000, 0.1, s.now + 3_600_000));
+  s.usage.set('beta', usageAt(1, s.now + 86_400_000, 0.1, s.now + 3_600_000));
+  let result = await s.run('next');
+  assert.equal(result.proposed, 'alpha');
+  assert.equal(result.switchNeeded, false);
+  assert.equal(result.accounts.find(row => row.account === 'beta').exclusionReason, 'weekly-stop');
+  s.usage.set('beta', usageAt(0.2, s.now + 86_400_000, 0.99, s.now + 3_600_000));
+  result = await s.run('next');
+  assert.equal(result.accounts.find(row => row.account === 'beta').exclusionReason, 'five-hour-stop');
+  s.usage.clear();
+  result = await s.run('next');
+  assert.equal(result.proposed, null);
+  assert.equal(result.accounts.every(row => row.usage === 'unavailable' && !row.eligible), true);
+});
+
+test('an expired stored access token is reported, not used for a usage request', async t => {
+  const s = await setup(t, {}); s.seat.acceptRefresh = true; await s.save(); await s.prepare();
+  s.setVault('beta', s.credential('beta', s.now - 1));
+  const tokens = [];
+  const result = await s.run('next', undefined, { fetchUsage: async token => { tokens.push(token); return usageAt(0.1, s.now + 86_400_000); } });
+  assert.equal(tokens.length, 1);
+  assert.equal(result.accounts.find(row => row.account === 'beta').usage, 'access-expired');
+  assert.equal(result.proposed, 'alpha');
+});
+
+test('switch --auto switches to the proposal, or leaves the lane alone', async t => {
+  const s = await setup(t); await s.prepare();
+  s.usage.set('alpha', usageAt(0.3, s.now + 3 * 86_400_000, 0.1, s.now + 3_600_000));
+  s.usage.set('beta', usageAt(0.5, s.now + 86_400_000, 0.1, s.now + 3_600_000));
+  const switched = await s.run('switch', undefined, { auto: true });
+  assert.equal(switched.status, 'switched');
+  assert.equal(switched.label, 'beta');
+  assert.equal(s.laneValue(), s.values.beta);
+  const unchanged = await s.run('switch', undefined, { auto: true });
+  assert.equal(unchanged.status, 'unchanged');
+  assert.equal((await s.ledger()).laneAccount, 'beta');
+  s.usage.clear();
+  assert.equal((await s.run('switch', undefined, { auto: true })).status, 'unchanged');
+  s.assertLatestPreserved();
+});
+
+test('switch needs exactly one of --to and --auto, and next needs an import', async t => {
+  const s = await setup(t);
+  await assert.rejects(s.run('switch', undefined), { code: 'INVALID_COMMAND' });
+  await assert.rejects(s.run('switch', 'beta', { auto: true }), { code: 'INVALID_COMMAND' });
+  await assert.rejects(s.run('import', undefined), { code: 'INVALID_COMMAND' });
+  await assert.rejects(s.run('next', 'beta'), { code: 'INVALID_COMMAND' });
+  await assert.rejects(s.run('next'), { code: 'INITIAL_IMPORT_REQUIRED' });
+  assert.equal(await runSeatCli(['next', '--auto', '--config', s.configPath], { env: s.env, write: () => {}, error: () => {} }), 1);
+});
+
+test('next refuses to use the network inside a test runner without an injected request', async t => {
+  const s = await setup(t); await s.prepare();
+  await assert.rejects(s.run('next', undefined, { fetchUsage: undefined }), { code: 'TEST_CONTEXT' });
+});
+
+// --- switching (carried over from the prototype) ----------------------------
+
+test('five round trips preserve credentials, logical ownership, generations, and unrelated metadata', async t => {
+  const s = await setup(t); await s.prepare();
+  for (let i = 0; i < 5; i++) {
+    for (const label of ['beta', 'alpha']) {
+      const result = await s.run('switch', label);
+      assert.equal(result.status, 'switched');
+      assert.equal(s.laneValue() === s.values[label], true);
+      const ledger = await s.ledger();
+      assert.equal(ledger.laneAccount, label);
+      for (const account of ['alpha', 'beta']) {
+        assert.equal(ledger.accounts[account].owner, account === label ? 'lane' : `vault:${s.services.vault[account]}`);
+        assert.equal(ledger.accounts[account].sourceConsumed, true);
+      }
+      const metadata = JSON.parse(await readFile(join(s.lane, '.claude.json'), 'utf8'));
+      assert.deepEqual(metadata, s.metadata(label));
+      s.assertLatestPreserved();
+    }
+  }
+  assert.equal((await s.ledger()).accounts.alpha.generation, 11);
+  assert.equal((await s.ledger()).accounts.beta.generation, 11);
+  for (const file of await readdir(s.state)) assert.equal((await lstat(join(s.state, file))).mode & 0o777, 0o600);
+  assert.equal((await s.disk()).includes(s.marker), false);
+});
+
+test('consumed sources are never read again, including by status and repeated import', async t => {
+  const s = await setup(t); await s.prepare(); s.store.calls.length = 0;
+  await assert.rejects(s.run('import', 'beta'));
+  await s.run('status'); await s.run('switch', 'beta');
+  assert.equal(s.store.calls.some(call => call.operation === 'read' && Object.values(s.services.source).includes(call.service)), false);
+});
+
+test('status exposes only ledger and existence/update metadata', async t => {
+  const s = await setup(t); await s.prepare(); s.store.calls.length = 0;
+  const result = await s.run('status');
+  assert.equal(result.status, 'status');
+  assert.equal(result.authMode, 'seat-swap');
+  assert.equal(s.store.calls.every(call => call.operation === 'attributes'), true);
+  assert.equal(JSON.stringify(result).includes('displayName'), false);
+});
+
+test('lane change during outgoing backup aborts before lane overwrite', async t => {
+  const s = await setup(t); await s.prepare();
+  const changed = s.credential('external');
+  s.store.before = (operation, service) => {
+    if (operation === 'write' && service === s.services.vault.alpha) {
+      s.latest.set('alpha', changed); s.store.seed(s.services.lane, changed);
+    }
+  };
+  await assert.rejects(s.run('switch', 'beta'), { code: 'LANE_CONFLICT' });
+  assert.equal(s.laneValue() === changed, true);
+  assert.equal((await s.ledger()).laneAccount, 'alpha');
+  await assert.rejects(s.run('status'), { code: 'HUMAN_REVIEW' });
+  s.assertLatestPreserved();
+});
+
+for (const oldSnapshot of [false, true]) {
+  test(`watch quarantines ${oldSnapshot ? 'old snapshot' : 'outgoing refreshed generation'} without rollback`, async t => {
+    const s = await setup(t); await s.prepare();
+    const changed = oldSnapshot ? s.values.alpha : s.credential('alpha-next');
+    let triggered = false;
+    await assert.rejects(s.run('switch', 'beta', { sleep: async () => {
+      if (!triggered) { triggered = true; s.latest.set('alpha', changed); s.store.seed(s.services.lane, changed); }
+    } }), { code: 'UNEXPECTED_LANE_WRITE' });
+    assert.equal(s.laneValue() === changed, true);
+    const quarantine = quarantined(s);
+    assert.equal(quarantine.length, 1);
+    assert.equal(quarantine[0][1].value === changed, true);
+    const ledger = await s.ledger();
+    assert.equal(ledger.reviewRequired, true);
+    assert.equal(ledger.accounts.alpha.needsReview, true);
+    assert.equal(ledger.accounts.beta.needsReview, true);
+    await assert.rejects(s.run('switch', 'alpha'), { code: 'HUMAN_REVIEW' });
+    assert.equal((await s.disk()).includes(s.marker), false);
+    s.assertLatestPreserved();
+  });
+}
+
+test('post-watch unexpected attribute change refuses the next switch', async t => {
+  const s = await setup(t); await s.prepare(); await s.run('switch', 'beta');
+  const changed = s.credential('delayed');
+  s.latest.set('beta', changed); s.store.seed(s.services.lane, changed);
+  await assert.rejects(s.run('switch', 'alpha'), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+  s.assertLatestPreserved();
+});
+
+for (const expiresAt of [null, 2_000_000_000_000 + 1000]) {
+  for (const target of ['lane', 'incoming']) {
+    test(`refuses ${target} with ${expiresAt === null ? 'missing' : 'near'} expiry before any write`, async t => {
+      const s = await setup(t); await s.prepare();
+      const raw = s.credential('expiry', expiresAt);
+      if (target === 'lane') {
+        s.store.entries.get(s.services.lane).value = raw;
+        s.setVault('alpha', raw);
+      } else s.setVault('beta', raw);
+      s.store.calls.length = 0;
+      await assert.rejects(s.run('switch', 'beta'), { code: 'EXPIRY_UNSAFE' });
+      assert.equal(s.store.calls.some(call => call.operation === 'write'), false);
+    });
+  }
+}
+
+test('active and stale locks both require manual clearance', async t => {
+  const s = await setup(t); await s.prepare();
+  for (const pid of [process.pid, 99999999]) {
+    await writeFile(join(s.state, 'seat.lock'), JSON.stringify({ pid, startedAt: 1 }));
+    await assert.rejects(s.run('switch', 'beta'), { code: 'LOCKED' });
+    await assert.rejects(s.run('status'), { code: 'LOCKED' });
+    await assert.rejects(s.run('next'), { code: 'LOCKED' });
+    await rm(join(s.state, 'seat.lock'));
+    s.assertLatestPreserved();
+  }
+});
+
+test('metadata mutation while saving credentials is preserved and stops the switch', async t => {
+  const s = await setup(t); await s.prepare();
+  const changed = JSON.stringify({ oauthAccount: { displayName: 'changed' }, keep: { nested: false } });
+  s.store.before = async (operation, service) => {
+    if (operation === 'write' && service === s.services.lane) await writeFile(join(s.lane, '.claude.json'), changed);
+  };
+  await assert.rejects(s.run('switch', 'beta'), { code: 'METADATA_CONFLICT' });
+  assert.equal(await readFile(join(s.lane, '.claude.json'), 'utf8'), changed);
+  await assert.rejects(s.run('switch', 'alpha'), { code: 'HUMAN_REVIEW' });
+  s.assertLatestPreserved();
+});
+
+test('with acceptRefresh a concurrent rewrite of other display fields is merged, keeping those fields', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save(); await s.prepare();
+  let rewrites = 0;
+  s.store.before = async (operation, service) => {
+    if (operation === 'write' && service === s.services.lane && rewrites++ === 0) {
+      const file = join(s.lane, '.claude.json');
+      const data = JSON.parse(await readFile(file, 'utf8')); data.cachedNumber = 7;
+      await writeFile(file, JSON.stringify(data), { mode: 0o600 });
+    }
+  };
+  assert.equal((await s.run('switch', 'beta')).status, 'switched');
+  const data = JSON.parse(await readFile(join(s.lane, '.claude.json'), 'utf8'));
+  assert.deepEqual(data.oauthAccount, s.metadata('beta').oauthAccount);
+  assert.equal(data.cachedNumber, 7);
+  assert.deepEqual(data.keep, { nested: true });
+  assert.equal((await s.ledger()).reviewRequired, false);
+});
+
+test('with acceptRefresh a concurrent display change to another identity still stops the switch', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save(); await s.prepare();
+  const changed = JSON.stringify(s.metadata('someone'));
+  s.store.before = async (operation, service) => {
+    if (operation === 'write' && service === s.services.lane) await writeFile(join(s.lane, '.claude.json'), changed);
+  };
+  await assert.rejects(s.run('switch', 'beta'), { code: 'METADATA_CONFLICT' });
+  assert.equal(await readFile(join(s.lane, '.claude.json'), 'utf8'), changed);
+  await assert.rejects(s.run('status'), { code: 'HUMAN_REVIEW' });
+  s.assertLatestPreserved();
+});
+
+test('real store throws in the test context before any invocation', () => {
+  assert.throws(() => new stores.MacOSStore({}), { code: 'TEST_CONTEXT' });
+});
+
+test('CLI catches arbitrary store errors without exposing credentials in either stream', async t => {
+  const s = await setup(t); await s.prepare();
+  const output = [];
+  s.store.before = () => { throw new Error(s.marker); };
+  const code = await runSeatCli(['switch', '--to', 'beta', '--apply', '--config', s.configPath], {
+    env: s.env, run: options => s.run(options.command, options.label, options),
+    write: value => output.push(value), error: value => output.push(value),
+  });
+  assert.equal(code, 1);
+  assert.equal(output.join('').includes(s.marker), false);
+  assert.equal((await s.disk()).includes(s.marker), false);
+  s.assertLatestPreserved();
+});
+
+test('initial account may consume the existing lane as its source', async t => {
+  const s = await setup(t);
+  s.seat.accounts.alpha = { source: 'lane' };
+  await s.save(); await s.prepare();
+  await s.run('switch', 'beta'); await s.run('switch', 'alpha');
+  assert.equal(s.laneValue() === s.values.alpha, true);
+});
+
+test('attribute change during the final confirmation still quarantines the observed value', async t => {
+  const s = await setup(t); await s.prepare();
+  const changed = s.credential('racing-generation');
+  let armed = false;
+  s.store.before = (operation, service) => {
+    if (armed && operation === 'read' && service === s.services.lane) {
+      armed = false; s.latest.set('alpha', changed); s.store.seed(service, changed);
+    }
+  };
+  await assert.rejects(s.run('switch', 'beta', { sleep: async () => { armed = true; } }), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal(quarantined(s).some(([, item]) => item.value === changed), true);
+  assert.equal(s.laneValue() === changed, true);
+  s.assertLatestPreserved();
+});
+
+test('interactive write request keeps both plaintext and encoded credentials out of argv', async t => {
+  const s = await setup(t);
+  for (const service of [s.services.lane, 'Claude Code-credentials', 'claude-rotator-seat:alpha']) {
+    const request = stores.writeRequest(service, 'trial-user', s.values.alpha);
+    assert.deepEqual(request.args, ['-i']);
+    assert.equal(JSON.stringify(request.args).includes(s.marker), false);
+    assert.equal(request.input.includes(s.marker), false);
+    assert.equal(request.input.includes(Buffer.from(s.values.alpha).toString('hex')), true);
+  }
+  assert.throws(() => stores.writeRequest('other-vault-alpha', 'trial-user', s.values.alpha));
+  assert.throws(() => stores.writeRequest(s.services.lane, 'bad"user', s.values.alpha));
+});
+
+test('metadata attribute parser uses only the modification timestamp', () => {
+  const timestamp = '20330518033320Z';
+  const metadata = `attributes:\n    "mdat"<timedate>=0x${Buffer.from(timestamp + '\0').toString('hex')}  "${timestamp}\\000"\n`;
+  assert.deepEqual(stores.parseAttributes(metadata), { exists: true, updatedAt: timestamp });
+  assert.throws(() => stores.parseAttributes('unparseable'));
+});
+
+for (const stage of api.STAGES) {
+  test(`unfinished ${stage} journal refuses every operation on restart`, async t => {
+    const s = await setup(t); await s.prepare();
+    const entry = { complete: false, stage, laneService: s.services.lane };
+    await writeFile(join(s.state, 'journal.json'), JSON.stringify(entry), { mode: 0o600 });
+    s.store.calls.length = 0;
+    for (const [command, label] of [['status'], ['import', 'alpha'], ['switch', 'beta'], ['next']]) {
+      await assert.rejects(s.run(command, label), { code: 'HUMAN_REVIEW' });
+    }
+    assert.equal(s.store.calls.length, 0);
+    assert.equal(s.laneValue() === s.values.alpha, true);
+    s.assertLatestPreserved();
+  });
+}
+
+for (const stage of ['backup-outgoing', 'compare-lane', 'write-lane', 'verify-lane', 'watch-lane', 'commit-ledger']) {
+  test(`injected storage failure at ${stage} leaves a blocking journal and no secret diagnostics`, async t => {
+    const s = await setup(t); await s.prepare();
+    let stopped = false;
+    s.store.before = async () => {
+      const record = JSON.parse(await readFile(join(s.state, 'journal.json'), 'utf8'));
+      if (!stopped && !record.complete && record.stage === stage) { stopped = true; throw new Error(s.marker); }
+    };
+    try { await s.run('switch', 'beta'); assert.fail('injected failure did not stop'); }
+    catch (error) { assert.equal(error.message.includes(s.marker), false); }
+    assert.equal(stopped, true);
+    s.store.before = null;
+    for (const [command, label] of [['status'], ['import', 'alpha'], ['switch', 'alpha']]) {
+      await assert.rejects(s.run(command, label), { code: 'HUMAN_REVIEW' });
+    }
+    assert.equal((await s.disk()).includes(s.marker), false);
+    s.assertLatestPreserved();
+  });
+}
+
+test('CLI success output, persisted state, and sanitized JSON parse errors contain no credentials or display data', async t => {
+  const s = await setup(t); await s.prepare();
+  s.usage.set('alpha', usageAt(0.3, s.now + 3 * 86_400_000));
+  s.usage.set('beta', usageAt(0.5, s.now + 86_400_000));
+  const output = [];
+  const streams = { write: value => output.push(value), error: value => output.push(value) };
+  for (const args of [['status'], ['next', '--apply'], ['switch', '--to', 'beta', '--apply']]) {
+    assert.equal(await runSeatCli([...args, '--config', s.configPath], {
+      ...streams, env: s.env, run: options => s.run(options.command, options.label, options),
+    }), 0);
+  }
+  s.store.entries.get(s.services.vault.alpha).value = `{${s.marker}`;
+  await assert.rejects(s.run('switch', 'alpha'), error => !error.message.includes(s.marker));
+  const exposed = output.join('\n') + await s.disk();
+  assert.equal(exposed.includes(s.marker), false);
+  assert.equal(output.join('').includes('displayName'), false);
+  assert.equal(output.join('').includes('oauthAccount'), false);
+  assert.equal(output.join('').includes('@example.test'), false);
+});
+
+test('initial import refuses display mutation after the initial lane comparison', async t => {
+  const s = await setup(t);
+  s.store.before = async (operation, service) => {
+    if (operation === 'write' && service === s.services.vault.alpha) {
+      await writeFile(join(s.lane, '.claude.json'), JSON.stringify(s.metadata('unexpected')));
+    }
+  };
+  await assert.rejects(s.run('import', 'alpha'), { code: 'METADATA_CONFLICT' });
+  await assert.rejects(s.run('status'), { code: 'HUMAN_REVIEW' });
+  // Only the initial account has entered helper ownership at this point.
+  s.assertLatestPreserved(['alpha']);
+});
+
+test('changing HOME does not permit the OS home or its protected trees', async t => {
+  const s = await setup(t);
+  const realHome = userInfo().homedir;
+  let protectedCalls = 0;
+  const fs = Object.fromEntries(['lstat', 'realpath', 'open', 'rename', 'unlink'].map(method => [method, async (...args) => {
+    const candidate = resolve(String(args[0]));
+    const suffix = relative(realHome, candidate);
+    if ((suffix === '' || (!suffix.startsWith('../') && suffix !== '..')) && !candidate.startsWith(s.root)) {
+      protectedCalls++;
+      throw new Error('filesystem fake refused a protected home path');
+    }
+    return filesystem[method](...args);
+  }]));
+  for (const dir of [join(realHome, '.claude', 'nested'), join(realHome, '.config', 'claude-rotator')]) {
+    s.seat.lane = { configDir: dir }; await s.save();
+    await assert.rejects(s.run('import', 'alpha', { fs }), { code: 'UNSAFE_PATH' });
+  }
+  s.seat.lane = { configDir: s.lane }; s.seat.accounts.beta = { sourceDir: join(realHome, '.claude') }; await s.save();
+  await assert.rejects(s.run('import', 'alpha', { fs }), { code: 'UNSAFE_PATH' });
+  assert.equal(protectedCalls, 0);
+  assert.equal(s.store.calls.length, 0);
+  assert.deepEqual(await readdir(s.state), []);
+});
+
+test('lexically protected paths make zero filesystem calls after normalization', async t => {
+  const s = await setup(t);
+  let calls = 0;
+  const fs = Object.fromEntries(['lstat', 'realpath', 'open', 'rename', 'unlink'].map(method => [method, async () => {
+    calls++;
+    throw new Error('filesystem fake must never be reached');
+  }]));
+  const files = safety.createFileAccess(s.env, { fs, home: s.home });
+  for (const home of [userInfo().homedir, s.home]) {
+    const protectedPaths = [join(home, '.claude'), join(home, '.claude', 'settings.json'),
+      join(home, '.claude.json'), join(home, '.config', 'claude-rotator', 'config.json'),
+      join(home, '.config', 'claude-rotator', 'state.json'), `${home}/unused/../.claude/settings.json`];
+    for (const path of protectedPaths) {
+      assert.throws(() => files.check(path), { code: 'UNSAFE_PATH' });
+      await assert.rejects(files.directory(path), { code: 'UNSAFE_PATH' });
+      await assert.rejects(files.fileInfo(path), { code: 'UNSAFE_PATH' });
+      await assert.rejects(files.readText(path), { code: 'UNSAFE_PATH' });
+      await assert.rejects(files.atomicWrite(path, '{}'), { code: 'UNSAFE_PATH' });
+      await assert.rejects(files.open(path), { code: 'UNSAFE_PATH' });
+      await assert.rejects(files.unlink(path), { code: 'UNSAFE_PATH' });
+      await assert.rejects(s.run('status', undefined, { configPath: path, fs }), { code: 'UNSAFE_PATH' });
+      assert.equal(calls, 0);
+    }
+  }
+});
+
+test('canonical recheck refuses a lexically safe path resolving to protected metadata', async t => {
+  const s = await setup(t);
+  const path = join(s.root, 'safe-name');
+  let opens = 0;
+  const fs = {
+    lstat: async candidate => candidate === path
+      ? { isFile: () => true, isSymbolicLink: () => false, uid: process.getuid(), nlink: 1, mode: 0o600 }
+      : { isDirectory: () => true, isSymbolicLink: () => false, uid: process.getuid() },
+    realpath: async candidate => candidate === path ? join(userInfo().homedir, '.claude.json') : normalize(candidate),
+    open: async () => { opens++; throw new Error('must not open canonical target'); },
+  };
+  const files = safety.createFileAccess(s.env, { fs });
+  await assert.rejects(files.readText(path), { code: 'UNSAFE_PATH' });
+  assert.equal(opens, 0);
+});
+
+test('status refuses a journal begun during attribute collection without writing', async t => {
+  const s = await setup(t); await s.prepare();
+  let injected = false;
+  s.store.before = async operation => {
+    if (!injected && operation === 'attributes') {
+      injected = true;
+      await writeFile(join(s.state, 'journal.json'), JSON.stringify({ complete: false }), { mode: 0o600 });
+    }
+  };
+  await assert.rejects(s.run('status'), { code: 'HUMAN_REVIEW' });
+  s.assertLatestPreserved();
+});
+
+test('status refuses an overlapping completed switch instead of mixing generations', async t => {
+  const s = await setup(t); await s.prepare();
+  let injected = false;
+  s.store.before = async operation => {
+    if (!injected && operation === 'attributes') { injected = true; await s.run('switch', 'beta'); }
+  };
+  await assert.rejects(s.run('status'), { code: 'LANE_CONFLICT' });
+  s.assertLatestPreserved();
+});
+
+test('outgoing display drift is rejected before overwriting its correct vault snapshot', async t => {
+  const s = await setup(t); await s.prepare();
+  const previous = s.store.entries.get(s.services.vault.alpha).value;
+  await writeFile(join(s.lane, '.claude.json'), JSON.stringify(s.metadata('unexpected')));
+  await assert.rejects(s.run('switch', 'beta'), { code: 'METADATA_CONFLICT' });
+  assert.equal(s.store.entries.get(s.services.vault.alpha).value === previous, true);
+  s.assertLatestPreserved();
+});
+
+const laneNear = async (t, accept, remainingMs) => {
+  const s = await setup(t);
+  if (accept) { s.seat.acceptRefresh = true; await s.save(); }
+  const raw = s.credential('alpha-near', s.now + remainingMs);
+  s.store.seed(s.services.lane, raw);
+  s.store.seed(s.services.source.alpha, raw);
+  s.latest.set('alpha', raw);
+  await s.prepare();
+  return s;
+};
+
+test('acceptRefresh refuses to overwrite a lane credential inside the refresh guard window before any write', async t => {
+  const s = await laneNear(t, true, 2_700_000);
+  s.store.calls.length = 0;
+  await assert.rejects(s.run('switch', 'beta'), { code: 'EXPIRY_UNSAFE' });
+  assert.equal(s.store.calls.some(call => call.operation === 'write'), false);
+  s.assertLatestPreserved();
+});
+
+test('without acceptRefresh the guard window is the plain margin only', async t => {
+  const s = await laneNear(t, false, 2_700_000);
+  assert.equal((await s.run('switch', 'beta')).status, 'switched');
+});
+
+test('the guard is checked again after the outgoing backup and refuses before the lane is written', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save(); await s.prepare();
+  let clock = s.now;
+  s.store.before = (operation, service) => {
+    if (operation === 'write' && service === s.services.vault.alpha) clock = s.now + 7_200_000 - 1_800_000;
+  };
+  s.store.calls.length = 0;
+  await assert.rejects(s.run('switch', 'beta', { now: () => clock }), { code: 'EXPIRY_UNSAFE' });
+  assert.equal(s.store.calls.some(call => call.operation === 'write' && call.service === s.services.lane), false);
+  s.assertLatestPreserved();
+});
+
+test('an update visible to the store immediately before writing is quarantined without overwrite', async t => {
+  const s = await setup(t); await s.prepare();
+  const latest = s.credential('alpha-before-write');
+  s.store.before = (operation, service) => {
+    if (operation === 'write' && service === s.services.lane) {
+      s.latest.set('alpha', latest); s.store.seed(service, latest);
+    }
+  };
+  await assert.rejects(s.run('switch', 'beta'), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal(s.laneValue() === latest, true);
+  s.assertLatestPreserved();
+});
+
+test('an extra attribute update between the write receipt and confirmation is treated as an unexpected write even with the expected value', async t => {
+  const s = await setup(t); await s.prepare();
+  const write = s.store.write.bind(s.store);
+  s.store.write = async (service, value, options) => {
+    const receipt = await write(service, value, options);
+    if (service === s.services.lane) s.store.seed(service, value);
+    return receipt;
+  };
+  await assert.rejects(s.run('switch', 'beta'), { code: 'UNEXPECTED_LANE_WRITE' });
+  s.assertLatestPreserved();
+});
+
+for (const remove of [false, true]) {
+  test(`quarantine preserves the detection value when the lane is ${remove ? 'deleted' : 'updated again'} before quarantine`, async t => {
+    const s = await setup(t); await s.prepare();
+    const detected = s.credential('alpha-detected');
+    const laterValue = s.credential('alpha-later');
+    let triggered = false; let intervened = false;
+    const fs = { ...filesystem, rename: async (from, to) => {
+      if (to === join(s.state, 'journal.json')) {
+        const entry = JSON.parse(await readFile(from, 'utf8'));
+        if (entry.stage === 'quarantine' && !intervened) {
+          intervened = true;
+          if (remove) s.store.entries.delete(s.services.lane);
+          else { s.latest.set('alpha', laterValue); s.store.seed(s.services.lane, laterValue); }
+        }
+      }
+      return filesystem.rename(from, to);
+    } };
+    await assert.rejects(s.run('switch', 'beta', { fs, sleep: async () => {
+      if (!triggered) {
+        triggered = true; s.latest.set('alpha', detected); s.store.seed(s.services.lane, detected);
+      }
+    } }), { code: 'UNEXPECTED_LANE_WRITE' });
+    assert.equal(intervened, true);
+    const isolated = quarantined(s);
+    assert.equal(isolated.some(([, item]) => item.value === detected), true);
+    assert.equal(isolated.length, remove ? 1 : 2);
+    if (!remove) assert.equal(isolated.some(([, item]) => item.value === laterValue), true);
+    else assert.equal(s.store.entries.has(s.services.lane), false);
+    await assert.rejects(s.run('switch', 'alpha'), { code: 'HUMAN_REVIEW' });
+    assert.equal((await s.disk()).includes(s.marker), false);
+    s.assertLatestPreserved();
+  });
+}
+
+test('same-second write-back is caught at switch start by comparing the current lane owner vault', async t => {
+  const s = await setup(t); await s.prepare(); await s.run('switch', 'beta');
+  s.store.fixedUpdatedAt = s.store.entries.get(s.services.lane).updatedAt;
+  const latest = s.credential('beta-same-second');
+  s.latest.set('beta', latest); s.store.seed(s.services.lane, latest);
+  await assert.rejects(s.run('switch', 'alpha'), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+  assert.equal(quarantined(s).some(([, item]) => item.value === latest), true);
+  s.assertLatestPreserved();
+});
+
+test('watch polls attributes only and the final confirmation still reads the value', async t => {
+  const s = await setup(t); await s.prepare();
+  const pollCalls = []; const finalCalls = [];
+  s.store.before = async (operation, service) => {
+    const entry = JSON.parse(await readFile(join(s.state, 'journal.json'), 'utf8'));
+    if (service === s.services.lane && entry.stage === 'watch-lane') pollCalls.push(operation);
+    if (service === s.services.lane && entry.stage === 'commit-ledger') finalCalls.push(operation);
+  };
+  await s.run('switch', 'beta');
+  assert.equal(pollCalls.length, 4);
+  assert.equal(pollCalls.every(operation => operation === 'attributes'), true);
+  assert.equal(finalCalls.filter(operation => operation === 'read').length, 1);
+  s.assertLatestPreserved();
+});
+
+test('same-second mutation hidden from watch attributes is caught by the final value comparison', async t => {
+  const s = await setup(t); await s.prepare();
+  s.store.fixedUpdatedAt = s.store.entries.get(s.services.lane).updatedAt;
+  const latest = s.credential('alpha-same-second-watch');
+  let changed = false;
+  await assert.rejects(s.run('switch', 'beta', { sleep: async () => {
+    if (!changed) { changed = true; s.latest.set('alpha', latest); s.store.seed(s.services.lane, latest); }
+  } }), { code: 'UNEXPECTED_LANE_WRITE' });
+  s.assertLatestPreserved();
+});
+
+test('status reports timestamp mismatch as a boolean without reading credentials', async t => {
+  const s = await setup(t); await s.prepare();
+  assert.equal((await s.run('status')).laneTimestampMismatch, false);
+  s.store.seed(s.services.lane, s.values.alpha); s.store.calls.length = 0;
+  const result = await s.run('status');
+  assert.equal(result.laneTimestampMismatch, true);
+  assert.equal(s.store.calls.every(call => call.operation === 'attributes'), true);
+  s.assertLatestPreserved();
+});
+
+test('without acceptRefresh a later generation in the lane is treated as an unexpected write and kept', async t => {
+  const s = await setup(t); await s.prepare(); await s.run('switch', 'beta');
+  const refreshed = s.credential('beta-refreshed', s.now + 9_000_000);
+  s.latest.set('beta', refreshed); s.store.seed(s.services.lane, refreshed);
+  await assert.rejects(s.run('switch', 'alpha'), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+  s.assertLatestPreserved();
+});
+
+test('acceptRefresh saves the official client refresh back to the outgoing vault and returns it later', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save();
+  await s.prepare(); await s.run('switch', 'beta');
+  const refreshed = s.credential('beta-refreshed', s.now + 9_000_000);
+  s.latest.set('beta', refreshed); s.store.seed(s.services.lane, refreshed);
+  const result = await s.run('switch', 'alpha');
+  assert.equal(result.status, 'switched');
+  assert.equal(s.vaultEntry('beta').credential, refreshed);
+  assert.equal(s.laneValue(), s.values.alpha);
+  assert.equal((await readFile(s.logPath, 'utf8')).includes('refresh-accepted'), true);
+  assert.equal((await s.run('switch', 'beta')).status, 'switched');
+  assert.equal(s.laneValue(), refreshed);
+  assert.equal((await s.ledger()).reviewRequired, false);
+  s.assertLatestPreserved();
+  assert.equal((await s.disk()).includes(s.marker), false);
+});
+
+test('acceptRefresh still quarantines a lane value that is not a later generation', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save();
+  await s.prepare(); await s.run('switch', 'beta');
+  const older = s.credential('beta-older', s.now + 3_600_000);
+  s.latest.set('beta', older); s.store.seed(s.services.lane, older);
+  await assert.rejects(s.run('switch', 'alpha'), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+  s.assertLatestPreserved();
+});
+
+test('acceptRefresh refuses when the lane display identity is not the outgoing account', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save();
+  await s.prepare(); await s.run('switch', 'beta');
+  const refreshed = s.credential('beta-refreshed', s.now + 9_000_000);
+  s.store.seed(s.services.lane, refreshed);
+  await writeFile(join(s.lane, '.claude.json'), JSON.stringify({ oauthAccount: { displayName: 'someone-else' }, keep: { nested: true } }), { mode: 0o600 });
+  await assert.rejects(s.run('switch', 'alpha'), { code: 'METADATA_CONFLICT' });
+});
+
+test('a stored account whose access token expired in the vault is refused without acceptRefresh and allowed with it', async t => {
+  const farFuture = 100_000_000;
+  const prepared = async accept => {
+    const s = await setup(t);
+    const alphaLong = s.credential('alpha-long', s.now + farFuture);
+    s.store.seed(s.services.lane, alphaLong);
+    s.store.seed(s.services.source.alpha, alphaLong);
+    if (accept) { s.seat.acceptRefresh = true; await s.save(); }
+    await s.prepare();
+    return s;
+  };
+  const refused = await prepared(false);
+  await assert.rejects(refused.run('switch', 'beta', { now: () => refused.now + 20_000_000 }), { code: 'EXPIRY_UNSAFE' });
+  const allowed = await prepared(true);
+  assert.equal((await allowed.run('switch', 'beta', { now: () => allowed.now + 20_000_000 })).status, 'switched');
+});
+
+test('credentials that carry an overflow marker are refused at import', async t => {
+  const s = await setup(t);
+  const split = JSON.stringify({ claudeAiOauth: { accessToken: `${s.marker}-split`, refreshToken: `${s.marker}-split-refresh`,
+    expiresAt: s.now + 7_200_000, keychainOverflow: { slot: 1 } } });
+  s.store.seed(s.services.lane, split);
+  s.store.seed(s.services.source.alpha, split);
+  await assert.rejects(s.run('import', 'alpha'), { code: 'OVERFLOW_UNSUPPORTED' });
+});
+
+const typedCredential = (s, label, expiresAt, subscriptionType) => JSON.stringify({ claudeAiOauth: {
+  accessToken: `${s.marker}-${label}`, refreshToken: `${s.marker}-refresh-${label}`, expiresAt, subscriptionType } });
+
+test('acceptRefresh refuses a lane value whose subscription type differs from the outgoing account', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save();
+  const betaMax = typedCredential(s, 'beta', s.now + 7_200_000, 'max');
+  s.store.seed(s.services.source.beta, betaMax); s.latest.set('beta', betaMax);
+  await s.prepare(); await s.run('switch', 'beta');
+  const foreign = typedCredential(s, 'beta-refreshed', s.now + 9_000_000, 'pro');
+  s.latest.set('beta', foreign); s.store.seed(s.services.lane, foreign);
+  await assert.rejects(s.run('switch', 'alpha'), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+  s.assertLatestPreserved(['beta']);
+});
+
+test('acceptRefresh accepts a later generation whose subscription type matches', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save();
+  const betaMax = typedCredential(s, 'beta', s.now + 7_200_000, 'max');
+  s.store.seed(s.services.source.beta, betaMax); s.latest.set('beta', betaMax);
+  await s.prepare(); await s.run('switch', 'beta');
+  const refreshed = typedCredential(s, 'beta-refreshed', s.now + 9_000_000, 'max');
+  s.latest.set('beta', refreshed); s.store.seed(s.services.lane, refreshed);
+  assert.equal((await s.run('switch', 'alpha')).status, 'switched');
+  s.assertLatestPreserved();
+});
+
+test('acceptRefresh refuses a lane value that reuses a token stored for the other account', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save();
+  await s.prepare(); await s.run('switch', 'beta');
+  const reused = JSON.stringify({ claudeAiOauth: { accessToken: `${s.marker}-beta-new`,
+    refreshToken: `${s.marker}-refresh-alpha`, expiresAt: s.now + 9_000_000 } });
+  s.latest.set('beta', reused); s.store.seed(s.services.lane, reused);
+  await assert.rejects(s.run('switch', 'alpha'), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+  s.assertLatestPreserved(['beta']);
+});
+
+async function expiredIncoming(t) {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save();
+  const alphaLong = s.credential('alpha-long', s.now + 100_000_000);
+  s.store.seed(s.services.lane, alphaLong);
+  s.store.seed(s.services.source.alpha, alphaLong);
+  s.latest.set('alpha', alphaLong);
+  await s.prepare();
+  const later = () => s.now + 20_000_000;
+  const switchWith = (changes, label = 'beta') => {
+    let step = 0;
+    return s.run('switch', label, { now: later, sleep: async () => {
+      const value = changes[step++];
+      if (value !== undefined) { s.latest.set('beta', value); s.store.seed(s.services.lane, value); }
+    } });
+  };
+  return { s, switchWith, later };
+}
+
+test('acceptRefresh takes the incoming account refresh during the watch and keeps its stored copy equal to the lane', async t => {
+  const { s, switchWith, later } = await expiredIncoming(t);
+  const refreshed = s.credential('beta-refreshed', s.now + 120_000_000);
+  assert.equal((await switchWith([refreshed])).status, 'switched');
+  assert.equal(s.laneValue(), refreshed);
+  assert.equal(s.vaultEntry('beta').credential, refreshed);
+  assert.equal((await readFile(s.logPath, 'utf8')).includes('watch-refresh-accepted'), true);
+  assert.equal((await s.ledger()).reviewRequired, false);
+  assert.equal((await s.run('switch', 'alpha', { now: later })).status, 'switched');
+  s.assertLatestPreserved();
+  assert.equal((await s.disk()).includes(s.marker), false);
+});
+
+test('a second change during the watch is treated as an unexpected write even after one accepted refresh', async t => {
+  const { s, switchWith } = await expiredIncoming(t);
+  const first = s.credential('beta-first', s.now + 120_000_000);
+  const second = s.credential('beta-second', s.now + 130_000_000);
+  await assert.rejects(switchWith([first, second]), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+});
+
+test('a change during the watch that reuses the outgoing account token is an unexpected write', async t => {
+  const { s, switchWith } = await expiredIncoming(t);
+  const outgoing = s.vaultEntry('alpha').credential;
+  const sameAsOutgoing = JSON.stringify({ claudeAiOauth: { ...JSON.parse(outgoing).claudeAiOauth,
+    accessToken: `${s.marker}-beta-newer`, expiresAt: s.now + 120_000_000 } });
+  await assert.rejects(switchWith([sameAsOutgoing]), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+});
+
+test('a change during the watch is treated as an unexpected write when the incoming account did not need a refresh', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save(); await s.prepare();
+  const refreshed = s.credential('beta-refreshed', s.now + 9_000_000);
+  let changed = false;
+  await assert.rejects(s.run('switch', 'beta', { sleep: async () => {
+    if (!changed) { changed = true; s.latest.set('beta', refreshed); s.store.seed(s.services.lane, refreshed); }
+  } }), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+});
+
+test('a change during the watch that carries an overflow marker is an unexpected write', async t => {
+  const { s, switchWith } = await expiredIncoming(t);
+  const split = JSON.stringify({ claudeAiOauth: { accessToken: `${s.marker}-beta-split`,
+    refreshToken: `${s.marker}-refresh-beta-split`, expiresAt: s.now + 120_000_000, keychainOverflow: { slot: 1 } } });
+  await assert.rejects(switchWith([split]), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.equal((await s.ledger()).reviewRequired, true);
+});
+
+test('a change during the watch is treated as an unexpected write and leaves the stored copy alone when the display identity is not the incoming account', async t => {
+  const { s, later } = await expiredIncoming(t);
+  const refreshed = s.credential('beta-refreshed', s.now + 120_000_000);
+  let changed = false;
+  await assert.rejects(s.run('switch', 'beta', { now: later, sleep: async () => {
+    if (changed) return;
+    changed = true; s.latest.set('beta', refreshed); s.store.seed(s.services.lane, refreshed);
+    await writeFile(join(s.lane, '.claude.json'), JSON.stringify({ oauthAccount: { displayName: 'someone-else' }, keep: { nested: true } }), { mode: 0o600 });
+  } }), { code: 'UNEXPECTED_LANE_WRITE' });
+  assert.notEqual(s.vaultEntry('beta').credential, refreshed);
+  assert.equal((await s.ledger()).reviewRequired, true);
+});
+
+test('acceptRefresh tolerates the official client rewriting other display-file fields during the watch', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save(); await s.prepare();
+  let changed = false;
+  const result = await s.run('switch', 'beta', { sleep: async () => {
+    if (changed) return; changed = true;
+    const file = join(s.lane, '.claude.json');
+    const data = JSON.parse(await readFile(file, 'utf8')); data.cachedUsageUtilization = { fiveHour: 0 }; data.oauthAccount.extra = 1;
+    await writeFile(file, JSON.stringify(data), { mode: 0o600 });
+  } });
+  assert.equal(result.status, 'switched');
+  assert.equal((await s.ledger()).reviewRequired, false);
+  assert.equal((await s.run('switch', 'alpha')).status, 'switched');
+  assert.equal(s.vaultEntry('beta').oauthAccount.extra, 1);
+  s.assertLatestPreserved();
+});
+
+test('acceptRefresh refuses a display identity that kept only the display name', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save(); await s.prepare();
+  let changed = false;
+  await assert.rejects(s.run('switch', 'beta', { sleep: async () => {
+    if (changed) return; changed = true;
+    await writeFile(join(s.lane, '.claude.json'), JSON.stringify({ oauthAccount: { displayName: 'beta' }, keep: { nested: true } }), { mode: 0o600 });
+  } }), { code: 'METADATA_CONFLICT' });
+});
+
+test('acceptRefresh still refuses when the display identity changes during the watch', async t => {
+  const s = await setup(t); s.seat.acceptRefresh = true; await s.save(); await s.prepare();
+  let changed = false;
+  await assert.rejects(s.run('switch', 'beta', { sleep: async () => {
+    if (changed) return; changed = true;
+    await writeFile(join(s.lane, '.claude.json'), JSON.stringify({ oauthAccount: { displayName: 'someone-else' }, keep: { nested: true } }), { mode: 0o600 });
+  } }), { code: 'METADATA_CONFLICT' });
+});
+
+test('without acceptRefresh any display-file change during the watch is refused', async t => {
+  const s = await setup(t); await s.prepare();
+  let changed = false;
+  await assert.rejects(s.run('switch', 'beta', { sleep: async () => {
+    if (changed) return; changed = true;
+    const file = join(s.lane, '.claude.json');
+    const data = JSON.parse(await readFile(file, 'utf8')); data.cachedUsageUtilization = { fiveHour: 0 };
+    await writeFile(file, JSON.stringify(data), { mode: 0o600 });
+  } }), { code: 'METADATA_CONFLICT' });
+});
+
+test('the event log keeps a bounded number of lines', async t => {
+  const s = await setup(t); await s.prepare();
+  const lines = Array.from({ length: 2100 }, (_, i) => JSON.stringify({ event: 'old', at: i })).join('\n') + '\n';
+  await writeFile(s.logPath, lines, { mode: 0o600 });
+  await s.run('switch', 'beta');
+  const kept = (await readFile(s.logPath, 'utf8')).trim().split('\n');
+  assert.equal(kept.length, 2000);
+  assert.equal(JSON.parse(kept.at(-1)).event, 'completed');
+});
