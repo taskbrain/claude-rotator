@@ -41,6 +41,7 @@ npm レジストリでは配布していません（`package.json` は `"private
   - [状態の JSON（codex-rotator status）](#状態の-jsoncodex-rotator-status)
   - [口座のフォルダで起動したときの守り](#口座のフォルダで起動したときの守り)
   - [複数の口座を使うリスク](#複数の口座を使うリスク)
+- [公式ログインの入れ替え（seat swap・試用）](#公式ログインの入れ替えseat-swap試用)
 - [主なコマンド](#主なコマンド)
 - [アップデート](#アップデート)
 - [アンインストール](#アンインストール)
@@ -1400,6 +1401,20 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 - 会話の記録は口座のフォルダごとに分かれて残り、ほかの口座のセッションからは見えません。
 - 2つのゲートは、これらを読んで受け入れたうえで、手で `true` にしてください。`enabled` を `false` に戻せば、exec は `disabled` で止まります。
 
+## 公式ログインの入れ替え（seat swap・試用）
+
+既定はオフです。プロキシ方式（既定）の動きは変わりません。macOS だけで動きます。
+
+Claude Code をプロキシ経由にせず、公式のログインの保存先（ログイン Keychain の `Claude Code-credentials`〈`CLAUDE_CONFIG_DIR` 指定時は接尾辞つきの名前〉と `.claude.json` の `oauthAccount`）を口座ごとの控えと入れ替えて、起動中・新規の `claude` を公式の接続のまま別の口座へ切り替えます。
+
+- 有効にするには、別の設定ファイル（`--config <path>` か `CLAUDE_ROTATOR_SEAT_CONFIG`）に `"authMode": "seat-swap"` を書きます。プロキシの `config.json` は読みも書きもしません。
+- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next`。`--apply` を付けない限り計画を表示するだけで、Keychain の値の読取・書込やファイルの書込をしません。
+- 口座の控えは `claude-rotator-seat:<id>` という別の名前で保存し、プロキシの口座（`claude-rotator:<id>`）とは重なりません。
+- `settings.json` や環境に `ANTHROPIC_BASE_URL` などの上書きがある間は、公式のログインが使われないため `import`・`switch` を拒否します（値は表示しません）。
+- `next` はプロキシと同じ順序の規則（週の枠のリセットが近い順など）で次の口座を提案し、上限に近い口座や使用量の分からない口座は提案しません。
+
+設定・切替の手順・移行と切り戻し・残るリスクは [docs/design/seat-swap.md](docs/design/seat-swap.md)（英語）にあります。
+
 ## 主なコマンド
 
 ```bash
@@ -1626,6 +1641,7 @@ This package is not published to the npm registry (`package.json` sets `"private
   - [Status JSON (codex-rotator status)](#status-json-codex-rotator-status)
   - [Guards When Codex Runs in an Account Folder](#guards-when-codex-runs-in-an-account-folder)
   - [The risks of using several accounts](#the-risks-of-using-several-accounts)
+- [Seat Swap: Switching the Official Login (opt-in)](#seat-swap-switching-the-official-login-opt-in)
 - [Commands](#commands)
 - [Update](#update)
 - [Uninstall](#uninstall)
@@ -2911,6 +2927,20 @@ Read the following before setting the two gates (`enabled` and `acknowledgedMult
 - To select an account, `exec` sends usage reads with the account's credentials (without `--account`, it reads accounts in config order until it finds one it can select).
 - Conversation records stay in each account folder separately and are not visible from sessions of other accounts.
 - Set the two gates to `true` by hand only after reading and accepting the above. Setting `enabled` back to `false` makes `exec` stop with `disabled`.
+
+### Seat Swap: Switching the Official Login (opt-in)
+
+Off by default and macOS only. The proxy mode is unchanged.
+
+Instead of routing Claude Code through the proxy, seat swap moves per-account copies in and out of the official client's own login (the login Keychain item `Claude Code-credentials`, or its suffixed name under `CLAUDE_CONFIG_DIR`, and `oauthAccount` in `.claude.json`), so running and new `claude` sessions switch accounts while staying on the official connection.
+
+- Enable it with a separate config file (`--config <path>` or `CLAUDE_ROTATOR_SEAT_CONFIG`) that sets `"authMode": "seat-swap"`. The proxy's `config.json` is never read or written.
+- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next`. Without `--apply` it only prints a plan: no Keychain value is read or written and no file is written.
+- Per-account copies are stored as `claude-rotator-seat:<id>` and never share a name with the proxy's accounts (`claude-rotator:<id>`).
+- While `settings.json` or the environment sets an override such as `ANTHROPIC_BASE_URL`, the official login is not used, so `import` and `switch` refuse (values are never shown).
+- `next` proposes the next account with the proxy's own ordering (earliest weekly reset first, and so on) and never proposes an account near its limit or with unknown usage.
+
+Configuration, the switch sequence, migration, rollback and the remaining risks are described in [docs/design/seat-swap.md](docs/design/seat-swap.md).
 
 ### Commands
 
