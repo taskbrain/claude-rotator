@@ -190,6 +190,8 @@ refuse with `PROXY_ENV_ACTIVE`. An unreadable `settings.json` counts as set.
   conditions only reduce the chance of a mix-up. After each switch, check the
   reset times shown by `/usage` in every session against the account you
   switched to.
+- An update between the last read after the watch and the ledger commit is
+  not detected by that switch; the next switch compares the lane again.
 - The incoming account's vault item is brought up to date only by the next
   switch (or by an accepted refresh during the watch).
 - If the incoming account's refresh fails, its credential stays expired and
