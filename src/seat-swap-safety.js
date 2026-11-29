@@ -149,9 +149,10 @@ export function createFileAccess(env, { fs = defaultFs, home, lane = null } = {}
   }
 
   // Temporary file in the same directory, fsync, compare (when `expected` is
-  // given), rename, then fsync the directory. A replaced file keeps its
-  // permission bits; a new file is created 0600.
-  async function atomicWrite(path, text, { expected, maxBytes = STATE_FILE_MAX_BYTES } = {}) {
+  // given), `beforeRename` (when given; a throw abandons the write and removes
+  // the temporary file), rename, then fsync the directory. A replaced file
+  // keeps its permission bits; a new file is created 0600.
+  async function atomicWrite(path, text, { expected, maxBytes = STATE_FILE_MAX_BYTES, beforeRename } = {}) {
     const existing = await fileInfo(path, { optional: true });
     const mode = existing ? existing.mode & 0o777 : 0o600;
     const temporary = join(dirname(path), `${TEMPORARY_PREFIX}${randomUUID()}.tmp`);
@@ -164,6 +165,7 @@ export function createFileAccess(env, { fs = defaultFs, home, lane = null } = {}
       await handle.close(); handle = null;
       await fileInfo(path, { optional: true });
       if (expected !== undefined && await readText(path, { optional: true, maxBytes }) !== expected) fail('METADATA_CONFLICT');
+      if (beforeRename) await beforeRename();
       await fs.rename(check(temporary), check(path));
       const parent = await fs.open(check(dirname(path)), constants.O_RDONLY);
       try { await parent.sync(); } finally { await parent.close(); }
@@ -181,16 +183,6 @@ export function createFileAccess(env, { fs = defaultFs, home, lane = null } = {}
     unlink: async path => {
       check(path); await directory(dirname(path));
       return fs.unlink(path);
-    },
-    // Renaming and hard-linking stay inside one checked directory (the state
-    // directory's lock file is set aside and restored this way).
-    rename: async (from, to) => {
-      check(from); check(to); await directory(dirname(from)); await directory(dirname(to));
-      return fs.rename(from, to);
-    },
-    link: async (from, to) => {
-      check(from); check(to); await directory(dirname(from)); await directory(dirname(to));
-      return fs.link(from, to);
     },
     // A lock directory's modification time, or null when it does not exist.
     lockInfo: async path => {

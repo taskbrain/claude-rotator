@@ -6,8 +6,7 @@ import { AccountUrgency, URGENCY_THRESHOLD } from './account-urgency.js';
 import { fetchProfile as defaultFetchProfile, fetchUsage as defaultFetchUsage } from './oauth.js';
 import { applyUsagePayload, emptyQuota, scopeMatchesModelFamily } from './quota.js';
 import { detectProxyEnv, loadSeatConfig, QUARANTINE_PATTERN, QUARANTINE_PREFIX } from './seat-swap-config.js';
-import { join } from 'node:path';
-import { asciiJson, fail, json, METADATA_MAX_BYTES, object, safeError, TEMPORARY_PREFIX } from './seat-swap-safety.js';
+import { asciiJson, fail, json, METADATA_MAX_BYTES, object, safeError } from './seat-swap-safety.js';
 import { inTestContext, MacOSStore, MemoryStore } from './seat-swap-store.js';
 
 // The official client refreshes its own lane credential at about its expiry.
@@ -26,9 +25,11 @@ const LOG_MAX_LINES = 2000;
 const DISPLAY_LOCK_REFRESH_MS = 1000;
 const DISPLAY_LOCK_WAIT_MS = 100;
 const DISPLAY_LOCK_ATTEMPTS = 50;
-// A display file lock left by this tool's own stopped run is removed by
-// `resolve` only once it has not been refreshed for this long (the official
-// client treats a lock as stale after the same time).
+// A display file lock older than this is reported as stale by `status` (the
+// official client treats a lock as stale after the same time). It is never
+// removed automatically: a stale lock can be taken over by the official
+// client at any moment, and an empty lock directory cannot be told apart
+// from its replacement before it is removed.
 const DISPLAY_LOCK_STALE_MS = 10_000;
 const WEEK_MS = 7 * 24 * 3_600_000;
 // Attribute reads during the watch are retried this many times on a Keychain
@@ -263,23 +264,36 @@ const publicLock = held => (held ? { pid: held.pid, alive: held.alive } : null);
 
 /**
  * Removes the state lock only when its process is gone, and only the lock
- * that was checked: it is renamed aside first and removed only when the
- * renamed file still holds what was read. Anything else (another run took the
- * lock in between) is put back and refused.
+ * that was checked. The lock name is never vacated while it may be in use:
+ * a separate reclaim lock (`seat.lock.reclaim`, O_EXCL) is taken first, so
+ * only one reclaimer at a time looks at the lock; the lock is read again under
+ * it and unlinked only if it still holds what was read and its process is
+ * still gone. A normal acquirer cannot replace an existing lock (O_EXCL), so
+ * nothing else can change it in between. A reclaim lock left behind stops
+ * everything with LOCKED until a person removes it.
  */
 async function removeDeadLock(config) {
-  const { link, readText, rename, unlink } = config.files;
+  const { open, unlink } = config.files;
   const held = await readLock(config);
   if (held === null) return;
   if (held.alive !== false) fail('LOCKED');
-  const aside = `${config.lockPath}.stale-${randomUUID()}`;
-  try { await rename(config.lockPath, aside); } catch (error) {
-    if (error?.code === 'ENOENT') return;
+  const reclaimPath = `${config.lockPath}.reclaim`;
+  let handle;
+  try {
+    handle = await open(reclaimPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  } catch (error) {
+    if (error?.code === 'EEXIST') fail('LOCKED');
     throw error;
   }
-  if (await readText(aside, { optional: true }) === held.raw) { await unlink(aside); return; }
-  try { await link(aside, config.lockPath); await unlink(aside); } catch {}
-  fail('LOCKED');
+  try {
+    try { await handle.writeFile(JSON.stringify({ pid: process.pid })); await handle.sync(); } finally { await handle.close(); }
+    const again = await readLock(config);
+    if (again === null) return;
+    if (again.raw !== held.raw || again.alive !== false) fail('LOCKED');
+    await unlink(config.lockPath);
+  } finally {
+    await unlink(reclaimPath).catch(() => {});
+  }
 }
 
 async function lock(config, now) {
@@ -312,7 +326,8 @@ const displayLockPath = config => `${config.lane.metadataPath}.lock`;
  * someone else, fresh or stale, is waited for and never taken over.
  *
  * The holder remembers the modification time it last set. `confirm` (called
- * right before each display file rename) and `release` check that the lock is
+ * by atomicWrite after the temporary file is ready and the file has been
+ * compared, right before the rename) and `release` check that the lock is
  * still there with that time; a failed refresh, a missing lock or another
  * time means the lock is no longer ours: DISPLAY_LOCK_LOST, and the display
  * file is not written. A directory with another time is never removed.
@@ -380,29 +395,6 @@ async function displayLock(config, { sleep, now }) {
   };
 }
 
-/**
- * `resolve` may remove a display file lock this tool left behind: the
- * unfinished journal says this tool held it, the process that wrote the
- * journal is gone, and the lock has not been refreshed for longer than the
- * stale time. The lock is renamed aside and removed only if it is still the
- * one that was checked; otherwise it is put back and resolve waits for it.
- */
-async function removeOwnDisplayLock(config, entry, now) {
-  if (!entry || entry.complete !== false || entry.displayLock !== true || !Number.isSafeInteger(entry.pid)
-    || processAlive(entry.pid)) return;
-  const { lockInfo, rename, rmdir } = config.files;
-  const path = displayLockPath(config);
-  const info = await lockInfo(path);
-  if (!info || now() - info.mtimeMs <= DISPLAY_LOCK_STALE_MS) return;
-  const aside = join(config.lane.dir, `${TEMPORARY_PREFIX}${randomUUID()}.tmp`);
-  try { await rename(path, aside); } catch (error) {
-    if (error?.code === 'ENOENT') return;
-    throw error;
-  }
-  const moved = await lockInfo(aside);
-  if (moved && moved.mtimeMs === info.mtimeMs) { await rmdir(aside); return; }
-  if (await lockInfo(path) === null) await rename(aside, path).catch(() => {});
-}
 
 function planFor(command, auto) {
   if (command === 'import') return ['read-source-once', 'save-vault', 'consume-source'];
@@ -649,7 +641,6 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       if (command === 'resolve') {
         // A person has looked at the stopped state and says which account the
         // lane holds. The server must agree before anything is written.
-        await removeOwnDisplayLock(config, await readJournal(config), now);
         const lane = await stableRead(store, config.lane.service);
         refuseOverflow(lane.value);
         const laneOauth = credential(lane.value).oauth;
@@ -666,8 +657,8 @@ export async function runSeatOperation({ configPath, env = process.env, command,
         if (!displayMatches) {
           const currentRaw = await readMetadata(config.lane.metadataPath);
           const replacement = JSON.stringify({ ...display(currentRaw), oauthAccount: stored.oauthAccount }, null, 2) + '\n';
-          await displayHold.confirm();
-          await atomicWrite(config.lane.metadataPath, replacement, { expected: currentRaw, maxBytes: METADATA_MAX_BYTES });
+          await atomicWrite(config.lane.metadataPath, replacement, { expected: currentRaw, maxBytes: METADATA_MAX_BYTES,
+            beforeRename: () => displayHold.confirm() });
           await displayHold.release(); displayHold = null;
         }
         const previousOwner = ledger.laneAccount;
@@ -823,9 +814,9 @@ export async function runSeatOperation({ configPath, env = process.env, command,
         if (attempt > 1 && !sameIdentity(current.oauthAccount, outgoingSnapshot.oauthAccount)) fail('METADATA_CONFLICT');
         current.oauthAccount = saved.oauthAccount;
         replacement = JSON.stringify(current, null, 2) + '\n';
-        await displayHold.confirm();
         try {
-          await atomicWrite(metadataPath, replacement, { expected: currentRaw, maxBytes: METADATA_MAX_BYTES });
+          await atomicWrite(metadataPath, replacement, { expected: currentRaw, maxBytes: METADATA_MAX_BYTES,
+            beforeRename: () => displayHold.confirm() });
           break;
         } catch (error) {
           if (!config.acceptRefresh || safeError(error).code !== 'METADATA_CONFLICT' || attempt >= METADATA_ATTEMPTS) throw error;

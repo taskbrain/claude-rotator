@@ -280,9 +280,9 @@ test('acceptRefresh is on unless the config turns it off', async t => {
 
 function spyFs(s) {
   const touched = [];
-  const fs = Object.fromEntries(['lstat', 'realpath', 'open', 'rename', 'link', 'unlink', 'mkdir', 'rmdir', 'utimes'].map(method => [method, async (...args) => {
+  const fs = Object.fromEntries(['lstat', 'realpath', 'open', 'rename', 'unlink', 'mkdir', 'rmdir', 'utimes'].map(method => [method, async (...args) => {
     touched.push(resolve(String(args[0])));
-    if (method === 'rename' || method === 'link') touched.push(resolve(String(args[1])));
+    if (method === 'rename') touched.push(resolve(String(args[1])));
     return filesystem[method](...args);
   }]));
   return { fs, touched };
@@ -1685,20 +1685,51 @@ test('selection.modelFamily adds that family\'s weekly limit to the 97% line', a
 const journalAt = async s => JSON.parse(await readFile(join(s.state, 'journal.json'), 'utf8'));
 const withTopOverflow = raw => JSON.stringify({ ...JSON.parse(raw), keychainOverflow: { slot: 1 } });
 
-// 1. Only the checked state lock is removed.
-test('resolve does not remove a state lock another run took after the dead one was read', async t => {
+// 1. Only the checked state lock is removed, and its name is never vacated.
+const deadLock = JSON.stringify({ pid: 99999999, startedAt: 1 });
+
+test('resolve does not remove a state lock that changed after the dead one was read', async t => {
   const s = await setup(t); await s.prepare();
   const lockPath = join(s.state, 'seat.lock');
-  await writeFile(lockPath, JSON.stringify({ pid: 99999999, startedAt: 1 }), { mode: 0o600 });
+  await writeFile(lockPath, deadLock, { mode: 0o600 });
   const live = JSON.stringify({ pid: process.pid, startedAt: 2, nonce: 'other-run' });
-  let replaced = false;
-  const fs = { ...filesystem, rename: async (from, to) => {
-    if (from === lockPath && !replaced) { replaced = true; await writeFile(lockPath, live, { mode: 0o600 }); }
-    return filesystem.rename(from, to);
+  const fs = { ...filesystem, open: async (path, flags, ...rest) => {
+    const handle = await filesystem.open(path, flags, ...rest);
+    if (path === `${lockPath}.reclaim`) await writeFile(lockPath, live, { mode: 0o600 });
+    return handle;
   } };
   await assert.rejects(s.run('resolve', 'alpha', { fs }), { code: 'LOCKED' });
   assert.equal(await readFile(lockPath, 'utf8'), live);
   assert.deepEqual((await readdir(s.state)).filter(name => name.startsWith('seat.lock.')), []);
+});
+
+test('while a dead state lock is reclaimed its name stays taken, so other runs are refused', async t => {
+  const s = await setup(t); await s.prepare();
+  const lockPath = join(s.state, 'seat.lock');
+  await writeFile(lockPath, deadLock, { mode: 0o600 });
+  const during = [];
+  const fs = { ...filesystem, unlink: async path => {
+    if (path === lockPath && during.length === 0) {
+      during.push(await readFile(lockPath, 'utf8'));
+      // A normal acquirer and a second reclaimer arrive in the middle.
+      during.push(await s.run('switch', 'beta').then(() => 'switched', error => error.code));
+      during.push(await s.run('resolve', 'alpha').then(() => 'resolved', error => error.code));
+    }
+    return filesystem.unlink(path);
+  } };
+  assert.equal((await s.run('resolve', 'alpha', { fs })).status, 'resolved');
+  assert.deepEqual(during, [deadLock, 'LOCKED', 'LOCKED']);
+  await assert.rejects(lstat(lockPath), { code: 'ENOENT' });
+  assert.deepEqual((await readdir(s.state)).filter(name => name.startsWith('seat.lock')), []);
+});
+
+test('a reclaim lock left behind stops resolve with the state lock untouched', async t => {
+  const s = await setup(t); await s.prepare();
+  const lockPath = join(s.state, 'seat.lock');
+  await writeFile(lockPath, deadLock, { mode: 0o600 });
+  await writeFile(`${lockPath}.reclaim`, JSON.stringify({ pid: 99999999 }), { mode: 0o600 });
+  await assert.rejects(s.run('resolve', 'alpha'), { code: 'LOCKED' });
+  assert.equal(await readFile(lockPath, 'utf8'), deadLock);
 });
 
 test('two resolves of the same dead state lock leave one lock holder at a time', async t => {
@@ -1774,26 +1805,90 @@ async function leftDisplayLock(t, { pid = 99999999, recorded = true, ageMs = 60_
   return { s, lockDir };
 }
 
-test('resolve removes a stale display file lock its own dead run recorded, and status reports it', async t => {
+test('status reports a stale display file lock its own dead run recorded, and resolve goes on once it is removed by hand', async t => {
   const { s, lockDir } = await leftDisplayLock(t);
   const diagnosis = await s.run('status');
   assert.equal(diagnosis.status, 'blocked');
   assert.deepEqual([diagnosis.journal.displayLockHeld, diagnosis.journal.alive], [true, false]);
   assert.equal(diagnosis.displayLock.stale, true);
   assert.equal(diagnosis.displayLock.ageMs >= 60_000, true);
+  await assert.rejects(s.run('resolve', 'beta'), { code: 'DISPLAY_LOCK_BUSY' });
+  assert.equal((await lstat(lockDir)).isDirectory(), true);
+  await filesystem.rmdir(lockDir);
   const result = await s.run('resolve', 'beta');
   assert.deepEqual([result.status, result.displayReplaced], ['resolved', true]);
-  await assert.rejects(lstat(lockDir), { code: 'ENOENT' });
   assert.equal((await s.run('status')).displayLock, null);
 });
 
 for (const [name, options] of [['a fresh lock', { ageMs: 1000 }], ['a lock whose run is alive', { pid: process.pid }],
   ['a lock the journal does not record', { recorded: false }]]) {
-  test(`resolve leaves ${name} alone and waits for it`, async t => {
+  test(`resolve never removes a display file lock: ${name}`, async t => {
     const { s, lockDir } = await leftDisplayLock(t, options);
-    await assert.rejects(s.run('resolve', 'beta'), { code: 'DISPLAY_LOCK_BUSY' });
+    const fs = { ...filesystem, rename: async (from, to) => {
+      assert.notEqual(from, lockDir);
+      return filesystem.rename(from, to);
+    } };
+    await assert.rejects(s.run('resolve', 'beta', { fs }), { code: 'DISPLAY_LOCK_BUSY' });
     assert.equal((await lstat(lockDir)).isDirectory(), true);
   });
+}
+
+// The display file lock is confirmed after the temporary file is ready and
+// the file has been compared, right before the rename.
+const temporaryIn = (s, path) => typeof path === 'string' && resolve(path, '..') === resolve(s.lane)
+  && path.split('/').at(-1).startsWith(safety.TEMPORARY_PREFIX);
+for (const command of ['switch', 'resolve']) {
+  for (const [name, change] of [
+    ['taken over', async dir => {
+      await filesystem.rmdir(dir); await mkdir(dir);
+      const other = new Date(1_000_000); await filesystem.utimes(dir, other, other);
+    }],
+    ['refresh failing', null],
+  ]) {
+    test(`${command} stops with DISPLAY_LOCK_LOST when the display lock is ${name} after the temporary file is created`, async t => {
+      let s;
+      if (command === 'switch') { s = await setup(t); await s.prepare(); }
+      else {
+        s = await setup(t); await s.prepare();
+        s.store.before = async () => {
+          const record = await journalAt(s);
+          if (!record.complete && record.stage === 'verify-lane') throw new Error('stop');
+        };
+        await assert.rejects(s.run('switch', 'beta'));
+        s.store.before = null;
+      }
+      const lockDir = join(s.lane, '.claude.json.lock');
+      const display = join(s.lane, '.claude.json');
+      const before = await readFile(display, 'utf8');
+      let broken = false;
+      let renamedDisplay = false;
+      const fs = { ...filesystem,
+        open: async (path, ...rest) => {
+          const handle = await filesystem.open(path, ...rest);
+          if (!broken && temporaryIn(s, path)) {
+            broken = true;
+            if (change) await change(lockDir);
+          }
+          return handle;
+        },
+        utimes: async (...args) => {
+          if (broken && !change) throw Object.assign(new Error('refresh failed'), { code: 'EIO' });
+          return filesystem.utimes(...args);
+        },
+        rename: async (from, to) => {
+          if (to === display) renamedDisplay = true;
+          return filesystem.rename(from, to);
+        },
+      };
+      await assert.rejects(s.run(command, 'beta', { fs }), { code: 'DISPLAY_LOCK_LOST' });
+      assert.equal(broken, true);
+      assert.equal(renamedDisplay, false);
+      assert.equal(await readFile(display, 'utf8'), before);
+      assert.deepEqual((await readdir(s.lane)).filter(name => name.startsWith(safety.TEMPORARY_PREFIX)), []);
+      if (change) assert.equal((await lstat(lockDir)).mtimeMs, 1_000_000);
+      else await assert.rejects(lstat(lockDir), { code: 'ENOENT' });
+    });
+  }
 }
 
 // 4. Overflow markers at the top of the lane item stop every path.
