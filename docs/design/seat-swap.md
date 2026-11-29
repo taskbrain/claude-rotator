@@ -187,14 +187,18 @@ waits for a few seconds and then refuses with `DISPLAY_LOCK_BUSY` before
 anything is written. While it holds the lock it creates nothing in the lane
 directory but its own temporary file and the lock directory.
 
-Seat swap remembers the modification time it last set. Right before each
-rename of the display file, and before releasing the lock, it checks that the
-directory still exists with that time and refreshes it. If a refresh failed,
-the directory is gone, or it carries another time, the lock is no longer its
-own: it stops with `DISPLAY_LOCK_LOST` without writing the display file, and
-it never removes a directory that carries another time. The journal records
-that the lock was held (with the process id), so that `resolve` can tell a
-lock this tool left behind from the official client's.
+Seat swap remembers the modification time it last set. Each replacement of
+the display file prepares its temporary file, compares the display file with
+what was read, and only then, immediately before the rename, checks that the
+directory still exists with that time and refreshes it; the same check runs
+before the lock is released. If a refresh failed, the directory is gone, or it
+carries another time, the lock is no longer its own: it stops with
+`DISPLAY_LOCK_LOST`, removes its temporary file without renaming it, and
+never removes a directory that carries another time. The journal records that
+the lock was held (with the process id), and `status` reports it, but no
+command ever removes a display file lock it did not just hold: a stale lock
+may be taken over by the official client at any moment, and an empty lock
+directory cannot be told apart from its replacement.
 
 ### Files and Keychain values
 
@@ -325,12 +329,17 @@ lane's login to `<id>`'s vault item (keeping the previous content), puts
 `<id>`'s identity in the display file if it shows another one, marks `<id>`
 as the lane account in the ledger, clears the review flags and finishes the
 journal. A `stateDir` lock is removed only when its process is gone
-(`LOCKED` otherwise), and only the lock that was checked: it is renamed aside
-and removed only if it still holds what was read, so a lock another run took
-in between is put back. A display file lock is removed only when the
-unfinished journal records that this tool held it, the process that wrote the
-journal is gone, and the lock has not been refreshed for more than ten
-seconds; any other display file lock is waited for (`DISPLAY_LOCK_BUSY`).
+(`LOCKED` otherwise), and only the lock that was checked. Its name is never
+vacated while it may be in use: `resolve` first takes a separate reclaim lock
+(`seat.lock.reclaim`, created exclusively), reads the lock again under it, and
+unlinks it only if it still holds what was read and its process is still
+gone. Another run cannot replace an existing lock, so nothing changes it in
+between; a second `resolve` meanwhile is refused with `LOCKED`. If a reclaim
+lock is left behind (the `resolve` that took it stopped), everything stays
+`LOCKED`: check that no seat command is running and delete `seat.lock.reclaim`
+and, if its process is gone, `seat.lock` in `stateDir` by hand. A display
+file lock is never removed by `resolve`; it is waited for
+(`DISPLAY_LOCK_BUSY`).
 Quarantine items are kept and listed in the ledger;
 delete them with Keychain Access once you no longer need them.
 
@@ -346,13 +355,15 @@ What the stage of an unfinished journal tells you:
 | `quarantine`, `review-ledger` | Whatever was observed; the observed values are in quarantine items. | Check `/usage` in a session to see which account the lane holds, then `resolve` with it. |
 | `resolve`, `finish` | As named by the interrupted resolve or operation. | Run the same `resolve` again. |
 
-If `status` shows a display file lock and the journal says this tool held it
-(`journal.displayLockHeld`, with `journal.alive: false`), `resolve` removes it
-once it is stale. If the journal does not record it (the run stopped between
-taking the lock and its next journal entry), or the process is still alive,
-`resolve` waits for it and refuses with `DISPLAY_LOCK_BUSY`; make sure no
-official client is running and remove `.claude.json.lock` next to the display
-file by hand.
+If `resolve` refuses with `DISPLAY_LOCK_BUSY`, look at `status`: `displayLock`
+shows whether the lock exists, its age and whether it is stale, and the
+journal shows whether this tool held it (`journal.displayLockHeld`) and
+whether that process is alive (`journal.alive`). A stale lock that this tool
+left behind (or that the journal does not record, when the run stopped
+between taking the lock and its next journal entry) is removed by hand:
+quit every official client session that uses this lane, check that
+`.claude.json.lock` next to the display file is an empty directory, remove it,
+and run `resolve` again.
 
 If the lane holds a login that none of the vault items belongs to, or the
 ledger is unreadable, log in again with `/login` and start over with a new
@@ -371,7 +382,9 @@ ledger is unreadable, log in again with `/login` and start over with a new
 - The display file lock follows public reports about the official client; it
   has not been verified against every client version. If the client wrote the
   display file without that lock between the last comparison and the rename,
-  that write would be lost.
+  that write would be lost. The lock check right before the rename and the
+  rename itself are separate system calls; a takeover of the lock between
+  the two is not detected (a directory lock cannot close that gap).
 - A session that still holds the previous account's login can write that
   account's refresh into the lane after the switch; the profile check then
   quarantines it instead of storing it under the wrong account. After each
