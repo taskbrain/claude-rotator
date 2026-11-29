@@ -10,7 +10,8 @@ const CODES = new Set(['DISABLED', 'CONFIG_REQUIRED', 'INVALID_CONFIG', 'UNSAFE_
   'INVALID_COMMAND', 'LOCKED', 'HUMAN_REVIEW', 'SOURCE_CONSUMED', 'INITIAL_IMPORT_REQUIRED',
   'INITIAL_MISMATCH', 'MISSING_ITEM', 'VAULT_OCCUPIED', 'EXPIRY_UNSAFE', 'LANE_CONFLICT',
   'LANE_CHANGED', 'METADATA_CONFLICT', 'VERIFY_FAILED', 'UNEXPECTED_LANE_WRITE', 'TEST_CONTEXT',
-  'KEYCHAIN_FAILED', 'OVERFLOW_UNSUPPORTED', 'PROXY_ENV_ACTIVE', 'NO_CANDIDATE', 'OPERATION_FAILED']);
+  'KEYCHAIN_FAILED', 'OVERFLOW_UNSUPPORTED', 'PROXY_ENV_ACTIVE', 'DISPLAY_LOCK_BUSY', 'LANE_SYNC_REQUIRED',
+  'IDENTITY_MISMATCH', 'INTERRUPTED', 'OPERATION_FAILED']);
 
 export class SeatSwapError extends Error {
   constructor(code) {
@@ -50,12 +51,21 @@ export const METADATA_MAX_BYTES = 64 * 1024 * 1024;
 
 const compare = value => process.platform === 'darwin' ? value.toLowerCase() : value;
 
+// Keychain values written by this tool are ASCII-only JSON: every character
+// outside printable ASCII is written as a \uXXXX escape, so the value reads
+// back byte for byte whatever `security` does with other bytes.
+export function asciiJson(value) {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
 /**
  * The trees this tool must never touch: the official configuration tree and
  * display file of every home it can see, and the proxy's own configuration,
  * state and data directories. `lane` names the only exception: when seat swap
  * is explicitly enabled, the configured official display file, temporary files
- * of this tool beside it, and its directory (for inspection only) are allowed.
+ * of this tool beside it, the display file's lock directory (`.claude.json.lock`,
+ * shared with the official client), and its directory (for inspection only)
+ * are allowed.
  * Nothing else under these trees, such as settings.json, is ever reachable.
  */
 export function protectedRoots(env, homes) {
@@ -78,11 +88,12 @@ export function createFileAccess(env, { fs = defaultFs, home, lane = null } = {}
   const { roots, files } = protectedRoots(env, homesFor(env, home));
   const laneDir = lane ? compare(lane.dir) : null;
   const laneFile = lane ? compare(lane.metadataPath) : null;
+  const laneLock = lane ? compare(`${lane.metadataPath}.lock`) : null;
 
   function allowedLanePath(path) {
     if (!lane) return false;
     const value = compare(path);
-    if (value === laneFile || value === laneDir) return true;
+    if (value === laneFile || value === laneDir || value === laneLock) return true;
     return compare(dirname(path)) === laneDir && TEMPORARY.test(basename(path));
   }
 
@@ -96,7 +107,7 @@ export function createFileAccess(env, { fs = defaultFs, home, lane = null } = {}
     return absolute(path);
   }
 
-  async function directory(path) {
+  async function directory(path, { privateDir = false } = {}) {
     check(path);
     let current = parse(path).root;
     for (const component of path.slice(current.length).split('/').filter(Boolean)) {
@@ -107,7 +118,8 @@ export function createFileAccess(env, { fs = defaultFs, home, lane = null } = {}
     const stat = await fs.lstat(path);
     const canonical = await fs.realpath(path);
     check(canonical);
-    if (stat.uid !== process.getuid() || canonical !== path) fail('UNSAFE_PATH');
+    if (stat.uid !== process.getuid() || canonical !== path
+      || (privateDir && (stat.mode & 0o777) !== 0o700)) fail('UNSAFE_PATH');
   }
 
   async function fileInfo(path, { optional = false, privateFile = false } = {}) {
@@ -169,6 +181,20 @@ export function createFileAccess(env, { fs = defaultFs, home, lane = null } = {}
     unlink: async path => {
       check(path); await directory(dirname(path));
       return fs.unlink(path);
+    },
+    // Lock directories (the display file's `.lock`): create without recursion,
+    // refresh the modification time while held, remove when released.
+    mkdir: async path => {
+      check(path); await directory(dirname(path));
+      return fs.mkdir(path, { mode: 0o700 });
+    },
+    rmdir: async path => {
+      check(path); await directory(dirname(path));
+      return fs.rmdir(path);
+    },
+    touch: async (path, at) => {
+      check(path);
+      return fs.utimes(path, at, at);
     },
   });
 }

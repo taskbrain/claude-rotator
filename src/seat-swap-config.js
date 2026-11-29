@@ -14,6 +14,10 @@ export const AUTH_MODES = Object.freeze(['proxy', 'seat-swap']);
 export const VAULT_PREFIX = 'claude-rotator-seat:';
 export const QUARANTINE_PREFIX = `${VAULT_PREFIX}quarantine-`;
 export const QUARANTINE_PATTERN = /^claude-rotator-seat:quarantine-\d{16}$/;
+// One earlier copy of each account's vault item, kept when it is overwritten.
+export const PREVIOUS_PREFIX = `${VAULT_PREFIX}previous-`;
+const RESERVED_ID_PREFIXES = ['quarantine-', 'previous-'];
+const reservedId = id => RESERVED_ID_PREFIXES.some(prefix => id.startsWith(prefix));
 export const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
 
 export const MIN_MARGIN_MS = 1_800_000;
@@ -34,8 +38,13 @@ export function assertConfig(config) {
 }
 
 export function vaultService(accountId) {
-  if (!ACCOUNT_ID_PATTERN.test(accountId || '') || accountId.startsWith('quarantine-')) fail('INVALID_CONFIG');
+  if (!ACCOUNT_ID_PATTERN.test(accountId || '') || reservedId(accountId)) fail('INVALID_CONFIG');
   return `${VAULT_PREFIX}${accountId}`;
+}
+
+export function previousService(accountId) {
+  vaultService(accountId);
+  return `${PREVIOUS_PREFIX}${accountId}`;
 }
 
 export function seatConfigPath({ configPath, env = process.env } = {}) {
@@ -92,7 +101,7 @@ export async function loadSeatConfig(configPath, env, { fs = defaultFs, home } =
   const files = createFileAccess(env, { fs, home: userHome, lane });
 
   const ids = Object.keys(raw.accounts);
-  if (ids.length < 2 || ids.some(id => !ACCOUNT_ID_PATTERN.test(id) || id.startsWith('quarantine-')
+  if (ids.length < 2 || ids.some(id => !ACCOUNT_ID_PATTERN.test(id) || reservedId(id)
     || ['__proto__', 'constructor', 'prototype'].includes(id))
     || !ids.includes(raw.initialAccount)) fail('INVALID_CONFIG');
   const stateDir = raw.stateDir;
@@ -106,7 +115,7 @@ export async function loadSeatConfig(configPath, env, { fs = defaultFs, home } =
     if (entry.source === 'lane') {
       if (id !== raw.initialAccount || entry.sourceDir !== undefined) fail('INVALID_CONFIG');
       accounts[id] = Object.freeze({ sourceDir: null, sourceMetadataPath: lane.metadataPath,
-        sourceService: lane.service, vaultService: vaultService(id) });
+        sourceService: lane.service, vaultService: vaultService(id), previousService: previousService(id) });
       continue;
     }
     if (entry.source !== undefined || typeof entry.sourceDir !== 'string') fail('INVALID_CONFIG');
@@ -115,7 +124,7 @@ export async function loadSeatConfig(configPath, env, { fs = defaultFs, home } =
     if (dir === lane.dir || dir === stateDir || homesFor(env, userHome).includes(dir)) fail('INVALID_CONFIG');
     sourceDirs.push(dir);
     accounts[id] = Object.freeze({ sourceDir: dir, sourceMetadataPath: join(dir, '.claude.json'),
-      sourceService: claudeKeychainServiceName(dir), vaultService: vaultService(id) });
+      sourceService: claudeKeychainServiceName(dir), vaultService: vaultService(id), previousService: previousService(id) });
   }
   if (new Set(sourceDirs).size !== sourceDirs.length) fail('INVALID_CONFIG');
   const services = [lane.service, ...sourceDirs.map(dir => claudeKeychainServiceName(dir))];
@@ -124,14 +133,16 @@ export async function loadSeatConfig(configPath, env, { fs = defaultFs, home } =
   if (raw.acceptRefresh !== undefined && typeof raw.acceptRefresh !== 'boolean') fail('INVALID_CONFIG');
   const selection = raw.selection ?? {};
   if (!object(selection) || (selection.order !== undefined && !['reset-first', 'required-pace'].includes(selection.order))
-    || (selection.fiveHourWindow !== undefined && typeof selection.fiveHourWindow !== 'boolean')) fail('INVALID_CONFIG');
+    || (selection.fiveHourWindow !== undefined && typeof selection.fiveHourWindow !== 'boolean')
+    || (selection.modelFamily !== undefined && selection.modelFamily !== null && selection.modelFamily !== 'fable')) fail('INVALID_CONFIG');
   const config = {
     authMode, acceptRefresh: raw.acceptRefresh !== false,
     lane, accounts: Object.freeze(accounts), initialAccount: raw.initialAccount, acct: raw.acct, stateDir,
     ledgerPath: join(stateDir, 'ledger.json'), logPath: join(stateDir, 'events.jsonl'),
     journalPath: join(stateDir, 'journal.json'), lockPath: join(stateDir, 'seat.lock'),
     marginMs: raw.marginMs ?? MIN_MARGIN_MS, watchMs: raw.watchMs ?? 120_000, pollMs: raw.pollMs ?? 1000,
-    selection: Object.freeze({ order: selection.order ?? 'reset-first', fiveHourWindow: selection.fiveHourWindow !== false }),
+    selection: Object.freeze({ order: selection.order ?? 'reset-first', fiveHourWindow: selection.fiveHourWindow !== false,
+      modelFamily: selection.modelFamily ?? null }),
     files,
   };
   if (![config.marginMs, config.watchMs, config.pollMs].every(value => Number.isSafeInteger(value) && value > 0)
@@ -141,7 +152,8 @@ export async function loadSeatConfig(configPath, env, { fs = defaultFs, home } =
   // Every derived path is checked lexically before any directory is inspected.
   files.check(lane.metadataPath);
   for (const account of Object.values(accounts)) files.check(account.sourceMetadataPath);
-  await files.directory(stateDir);
+  // The state directory holds the ledger and journal; only its owner may enter it.
+  await files.directory(stateDir, { privateDir: true });
   await files.directory(lane.dir);
   for (const dir of sourceDirs) await files.directory(dir);
   await files.fileInfo(lane.metadataPath);

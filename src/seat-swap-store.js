@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { assertConfig, QUARANTINE_PATTERN } from './seat-swap-config.js';
-import { fail } from './seat-swap-safety.js';
+import { fail, SeatSwapError } from './seat-swap-safety.js';
 
 // Store contract: attributes(service) -> {exists, updatedAt}; read(service) -> string;
 // write(service, string, {expectedUpdatedAt}?) -> {written, beforeUpdatedAt, updatedAt}.
@@ -63,6 +63,16 @@ export function writeRequest(service, acct, value) {
   return { args: ['-i'], input: `add-generic-password -U -a "${acct}" -s "${service}" -X "${Buffer.from(value, 'utf8').toString('hex')}"\n` };
 }
 
+// `security find-generic-password -w` prints a value that contains bytes
+// outside printable ASCII as hexadecimal. Such output is decoded when it is an
+// even run of hex digits that decodes to JSON; anything else is returned as is.
+export function decodeSecurityOutput(stdout) {
+  const text = stdout.replace(/\r?\n$/, '');
+  if (!/^(?:[0-9A-Fa-f]{2})+$/.test(text)) return text;
+  const decoded = Buffer.from(text, 'hex').toString('utf8');
+  try { JSON.parse(decoded); return decoded; } catch { return text; }
+}
+
 export function parseAttributes(result) {
   const modified = result.match(/"mdat"<timedate>=0x([0-9A-Fa-f]+)/);
   if (!modified || modified[1].length % 2 !== 0) fail('KEYCHAIN_FAILED');
@@ -80,7 +90,7 @@ function execute(args, input) {
       if (error) {
         // Keep only the numeric not-found result. Never forward Error.cmd/stderr.
         if (error.code === 44) resolve(null);
-        else reject(new Error('KEYCHAIN_FAILED'));
+        else reject(new SeatSwapError('KEYCHAIN_FAILED'));
       } else resolve(stdout);
     });
     child.stdin.on('error', () => {});
@@ -97,7 +107,7 @@ export class MacOSStore {
     testGuard(); assertConfig(config);
     this.#config = config;
     this.#allowed = new Set([config.lane.service,
-      ...Object.values(config.accounts).flatMap(account => [account.sourceService, account.vaultService])]);
+      ...Object.values(config.accounts).flatMap(account => [account.sourceService, account.vaultService, account.previousService])]);
   }
   check(service) {
     testGuard();
@@ -113,7 +123,7 @@ export class MacOSStore {
     this.check(service);
     const result = await execute(['find-generic-password', '-a', this.#config.acct, '-s', service, '-w']);
     if (result === null) fail('MISSING_ITEM');
-    return result.replace(/\r?\n$/, '');
+    return decodeSecurityOutput(result);
   }
   async write(service, value, { expectedUpdatedAt } = {}) {
     this.check(service);

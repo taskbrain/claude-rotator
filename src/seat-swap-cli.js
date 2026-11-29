@@ -7,8 +7,13 @@ export const SEAT_USAGE = `Usage:
   claude-rotator seat import --account <id> [--config <path>] [--apply]
   claude-rotator seat switch --to <id> [--config <path>] [--apply]
   claude-rotator seat switch --auto [--config <path>] [--apply]
-  claude-rotator seat next [--config <path>]   (reads stored credentials only with --apply)
+  claude-rotator seat next [--config <path>] [--apply]
+  claude-rotator seat resolve --lane-account <id> [--config <path>] [--apply]
+
+Without --apply, import, switch, next and resolve only print a plan.
+Exit status: 0 done, 1 refused, 2 no account can be proposed.
 `;
+export const NO_CANDIDATE_EXIT = 2;
 
 /**
  * `claude-rotator seat ...`. The config path comes from --config or
@@ -33,12 +38,13 @@ export async function runSeatCli(args, { env = process.env, run = runSeatOperati
       else if (flag === '--auto') {
         if (command !== 'switch') fail('INVALID_COMMAND');
         options.auto = true;
-      } else if (['--config', '--account', '--to'].includes(flag)) {
+      } else if (['--config', '--account', '--to', '--lane-account'].includes(flag)) {
         const value = rest[++i];
         if (!value || value.startsWith('--')) fail('INVALID_COMMAND');
         if (flag === '--config') options.configPath = value;
         else {
-          if ((flag === '--account' && command !== 'import') || (flag === '--to' && command !== 'switch')) fail('INVALID_COMMAND');
+          if ((flag === '--account' && command !== 'import') || (flag === '--to' && command !== 'switch')
+            || (flag === '--lane-account' && command !== 'resolve')) fail('INVALID_COMMAND');
           options.label = value;
         }
       } else fail('INVALID_COMMAND');
@@ -46,7 +52,7 @@ export async function runSeatCli(args, { env = process.env, run = runSeatOperati
     options.configPath = seatConfigPath({ configPath: options.configPath, env });
     const result = await run(options);
     write(JSON.stringify(result) + '\n');
-    return 0;
+    return result?.status === 'no-candidate' ? NO_CANDIDATE_EXIT : 0;
   } catch (caught) {
     error(JSON.stringify({ status: 'refused', code: safeError(caught).code }) + '\n');
     return 1;

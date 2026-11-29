@@ -2,11 +2,11 @@ import { constants } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout } from 'node:timers/promises';
-import { AccountUrgency } from './account-urgency.js';
-import { fetchUsage as defaultFetchUsage } from './oauth.js';
-import { applyUsagePayload, emptyQuota } from './quota.js';
+import { AccountUrgency, URGENCY_THRESHOLD } from './account-urgency.js';
+import { fetchProfile as defaultFetchProfile, fetchUsage as defaultFetchUsage } from './oauth.js';
+import { applyUsagePayload, emptyQuota, scopeMatchesModelFamily } from './quota.js';
 import { detectProxyEnv, loadSeatConfig, QUARANTINE_PATTERN, QUARANTINE_PREFIX } from './seat-swap-config.js';
-import { fail, json, METADATA_MAX_BYTES, object, safeError } from './seat-swap-safety.js';
+import { asciiJson, fail, json, METADATA_MAX_BYTES, object, safeError } from './seat-swap-safety.js';
 import { inTestContext, MacOSStore, MemoryStore } from './seat-swap-store.js';
 
 // The official client refreshes its own lane credential at about its expiry.
@@ -19,72 +19,73 @@ export const OUTGOING_REFRESH_GUARD_MS = 3_600_000;
 // fields of the display file between our read and our rename.
 const METADATA_ATTEMPTS = 3;
 const LOG_MAX_LINES = 2000;
+// The display file lock is the official client's: a directory next to the
+// file whose modification time its holder refreshes. It is never taken over
+// here, only waited for.
+const DISPLAY_LOCK_REFRESH_MS = 1000;
+const DISPLAY_LOCK_WAIT_MS = 100;
+const DISPLAY_LOCK_ATTEMPTS = 50;
+// Attribute reads during the watch are retried this many times on a Keychain
+// failure before the switch stops.
+const WATCH_READ_ATTEMPTS = 3;
+const WATCH_RETRY_MS = 250;
 
 export const STAGES = Object.freeze(['import-read', 'import-vault', 'import-commit',
   'backup-outgoing', 'compare-lane', 'write-lane', 'verify-lane', 'write-metadata',
-  'watch-lane', 'quarantine', 'review-ledger', 'commit-ledger', 'finish']);
-export const COMMANDS = Object.freeze(['status', 'import', 'switch', 'next']);
+  'watch-lane', 'quarantine', 'review-ledger', 'commit-ledger', 'resolve', 'finish']);
+export const COMMANDS = Object.freeze(['status', 'import', 'switch', 'next', 'resolve']);
 
-function oauthData(raw) {
+// The lane Keychain item is a JSON object. Only its `claudeAiOauth` member is
+// this tool's business: it is the only part that is compared, moved, accepted
+// as a refresh and kept in the vault. Every other member stays in the lane
+// with whatever value it has when the lane is written.
+function credential(raw) {
   const parsed = json(raw);
-  return { parsed, data: parsed?.claudeAiOauth ?? parsed };
+  if (!object(parsed) || !object(parsed.claudeAiOauth)) fail('OPERATION_FAILED');
+  return { parsed, oauth: parsed.claudeAiOauth };
 }
 
-function expiry(raw, now, margin, { allowExpiredAccess = false } = {}) {
-  const { data } = oauthData(raw);
-  if (!object(data) || typeof data.accessToken !== 'string' || !data.accessToken
-    || typeof data.refreshToken !== 'string' || !data.refreshToken
-    || !Number.isSafeInteger(data.expiresAt) || (!allowExpiredAccess && data.expiresAt <= now + margin)) fail('EXPIRY_UNSAFE');
+function tryCredential(raw) {
+  if (typeof raw !== 'string') return null;
+  try { return credential(raw); } catch { return null; }
 }
 
-// A stored credential that carries an overflow marker is split across more
-// than one item. Only the single main item is moved, so it refuses instead of
-// moving half of it.
+function laneWith(raw, oauth) {
+  const { parsed } = credential(raw);
+  return asciiJson({ ...parsed, claudeAiOauth: oauth });
+}
+
+function tokens(oauth) {
+  if (!object(oauth) || typeof oauth.accessToken !== 'string' || !oauth.accessToken
+    || typeof oauth.refreshToken !== 'string' || !oauth.refreshToken || !Number.isSafeInteger(oauth.expiresAt)) fail('EXPIRY_UNSAFE');
+  return oauth;
+}
+
+function expiry(oauth, now, margin, { allowExpiredAccess = false } = {}) {
+  const data = tokens(oauth);
+  if (!allowExpiredAccess && data.expiresAt <= now + margin) fail('EXPIRY_UNSAFE');
+}
+
+// A credential that carries an overflow marker is split across more than one
+// item. Only the single main item is moved, so it refuses instead of moving
+// half of it.
 function refuseOverflow(raw) {
-  const { parsed, data } = oauthData(raw);
-  if ((object(parsed) && parsed.keychainOverflow != null) || (object(data) && data.keychainOverflow != null)) fail('OVERFLOW_UNSUPPORTED');
-}
-
-function tokenFields(raw) {
-  const { data } = oauthData(raw);
-  if (!object(data) || typeof data.accessToken !== 'string' || !data.accessToken
-    || typeof data.refreshToken !== 'string' || !data.refreshToken || !Number.isSafeInteger(data.expiresAt)) fail('OPERATION_FAILED');
-  return data;
+  const { parsed, oauth } = credential(raw);
+  if (parsed.keychainOverflow != null || oauth.keychainOverflow != null) fail('OVERFLOW_UNSUPPORTED');
 }
 
 // A later generation of the same stored account: a different access token
-// that expires later.
-function isForwardRefresh(nextRaw, previousRaw) {
-  const next = tokenFields(nextRaw);
-  const previous = tokenFields(previousRaw);
-  return next.accessToken !== previous.accessToken && next.expiresAt > previous.expiresAt;
-}
-
-// Fields a refresh does not change. Fields missing on either side are not compared.
-function sameAccountShape(nextRaw, previousRaw) {
-  const next = tokenFields(nextRaw);
-  const previous = tokenFields(previousRaw);
-  return ['subscriptionType', 'rateLimitTier', 'scopes']
-    .every(key => next[key] === undefined || previous[key] === undefined || isDeepStrictEqual(next[key], previous[key]));
-}
-
-// A value that reuses a token of another stored account is that account's.
-function reusesOtherToken(nextRaw, otherRaws) {
-  const next = tokenFields(nextRaw);
-  return otherRaws.some(raw => {
-    const other = tokenFields(raw);
-    return other.accessToken === next.accessToken || other.refreshToken === next.refreshToken;
-  });
-}
-
-// Whose lineage a token belongs to cannot be proven without using it. This
-// only accepts a value that moves forward from the baseline, keeps the
-// account's own fields, and reuses no other stored token.
-function acceptableRefresh(nextRaw, baselineRaw, otherRaws) {
+// that expires later, the fields a refresh does not change, and no token that
+// is stored for another account. The server is asked separately (`ownedBy`).
+function acceptableRefresh(next, baseline, others) {
   try {
-    refuseOverflow(nextRaw);
-    return isForwardRefresh(nextRaw, baselineRaw) && sameAccountShape(nextRaw, baselineRaw)
-      && !reusesOtherToken(nextRaw, otherRaws);
+    if (next.keychainOverflow != null) return false;
+    const after = tokens(next);
+    const before = tokens(baseline);
+    return after.accessToken !== before.accessToken && after.expiresAt > before.expiresAt
+      && ['subscriptionType', 'rateLimitTier', 'scopes'].every(key => after[key] === undefined || before[key] === undefined
+        || isDeepStrictEqual(after[key], before[key]))
+      && !others.some(other => other.accessToken === after.accessToken || other.refreshToken === after.refreshToken);
   } catch { return false; }
 }
 
@@ -101,12 +102,27 @@ export function sameIdentity(left, right) {
   return !(typeof left.displayName === 'string' && typeof right.displayName === 'string') || left.displayName === right.displayName;
 }
 
+// Whose account a token belongs to, asked of the server with the token itself.
+// The account UUID decides when both sides have one; otherwise the e-mail.
+// A failed or empty answer is not a match. Nothing of the answer is kept.
+async function ownedBy(oauth, account, fetchProfile) {
+  try {
+    const profile = await fetchProfile(tokens(oauth).accessToken);
+    if (!object(profile) || !object(account)) return false;
+    if (typeof profile.accountUuid === 'string' && profile.accountUuid && typeof account.accountUuid === 'string') {
+      return profile.accountUuid === account.accountUuid;
+    }
+    return typeof profile.email === 'string' && profile.email !== '' && typeof account.emailAddress === 'string'
+      && profile.email.toLowerCase() === account.emailAddress.toLowerCase();
+  } catch { return false; }
+}
+
 function later(left, right) {
   if (/^\d+$/.test(left) && /^\d+$/.test(right)) return Number(left) > Number(right);
   return left > right;
 }
 
-function oauth(raw) {
+function display(raw) {
   const data = json(raw);
   if (!object(data) || !object(data.oauthAccount)) fail('OPERATION_FAILED');
   return data;
@@ -114,9 +130,11 @@ function oauth(raw) {
 
 function vault(raw) {
   const data = json(raw);
-  if (!object(data) || typeof data.credential !== 'string' || !object(data.oauthAccount)) fail('OPERATION_FAILED');
+  if (!object(data) || !object(data.claudeAiOauth) || !object(data.oauthAccount)) fail('OPERATION_FAILED');
   return data;
 }
+
+const vaultPayload = (oauth, oauthAccount) => asciiJson({ claudeAiOauth: oauth, oauthAccount });
 
 async function attributes(store, service) {
   const result = await store.attributes(service);
@@ -145,7 +163,24 @@ async function stableRead(store, service, allowChange = false) {
 
 function emptyLedger(config) {
   return { version: 1, laneService: config.lane.service, laneAccount: config.initialAccount,
-    updatedAt: null, reviewRequired: false, accounts: {}, quarantines: [] };
+    updatedAt: null, reviewRequired: false, accounts: {}, quarantines: [], usage: {} };
+}
+
+const finite = value => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+
+// The usage last observed for an account, kept so that an account whose
+// stored access token has expired can still be judged by it.
+function savedQuota(quota) {
+  if (!object(quota)) return null;
+  return {
+    unified7d: finite(quota.unified7d), unified7dReset: finite(quota.unified7dReset),
+    unified5h: finite(quota.unified5h), unified5hReset: finite(quota.unified5hReset),
+    weeklyScoped: Array.isArray(quota.weeklyScoped) ? quota.weeklyScoped.slice(0, 16).filter(object).map(limit => ({
+      key: typeof limit.key === 'string' ? limit.key.slice(0, 64) : 'scoped',
+      label: typeof limit.label === 'string' ? limit.label.slice(0, 64) : 'scoped',
+      utilization: finite(limit.utilization), resetAt: finite(limit.resetAt),
+    })) : [],
+  };
 }
 
 async function readLedger(config) {
@@ -155,9 +190,10 @@ async function readLedger(config) {
   if (!object(data) || data.version !== 1 || data.laneService !== config.lane.service
     || !Object.hasOwn(config.accounts, data.laneAccount) || typeof data.reviewRequired !== 'boolean'
     || typeof data.updatedAt !== 'string' || !/^[0-9TZ:.+-]{1,32}$/.test(data.updatedAt)
-    || !object(data.accounts) || !Array.isArray(data.quarantines)) fail('HUMAN_REVIEW');
+    || !object(data.accounts) || !Array.isArray(data.quarantines)
+    || (data.usage !== undefined && !object(data.usage))) fail('HUMAN_REVIEW');
   const result = { version: 1, laneService: data.laneService, laneAccount: data.laneAccount,
-    updatedAt: data.updatedAt, reviewRequired: data.reviewRequired, accounts: {}, quarantines: [] };
+    updatedAt: data.updatedAt, reviewRequired: data.reviewRequired, accounts: {}, quarantines: [], usage: {} };
   for (const [id, entry] of Object.entries(data.accounts)) {
     const account = config.accounts[id];
     if (!Object.hasOwn(config.accounts, id) || !account || !object(entry) || !['lane', `vault:${account.vaultService}`].includes(entry.owner)
@@ -174,15 +210,39 @@ async function readLedger(config) {
     if (!object(entry) || !QUARANTINE_PATTERN.test(entry.service) || !Number.isSafeInteger(entry.at)) fail('HUMAN_REVIEW');
     result.quarantines.push({ service: entry.service, at: entry.at });
   }
+  for (const [id, entry] of Object.entries(data.usage || {})) {
+    if (!Object.hasOwn(result.accounts, id) || !object(entry) || !Number.isSafeInteger(entry.observedAt)) fail('HUMAN_REVIEW');
+    result.usage[id] = { observedAt: entry.observedAt, quota: savedQuota(entry.quota) };
+  }
   return result;
 }
 
-async function pending(config) {
+async function readJournal(config) {
   const raw = await config.files.readText(config.journalPath, { optional: true, privateFile: true });
-  if (raw !== null) {
-    const entry = json(raw);
-    if (!object(entry) || entry.complete !== true || entry.laneService !== config.lane.service) fail('HUMAN_REVIEW');
-  }
+  if (raw === null) return null;
+  const entry = json(raw);
+  if (!object(entry) || typeof entry.complete !== 'boolean' || entry.laneService !== config.lane.service) fail('HUMAN_REVIEW');
+  return entry;
+}
+
+async function pending(config) {
+  const entry = await readJournal(config);
+  if (entry !== null && entry.complete !== true) fail('HUMAN_REVIEW');
+}
+
+function processAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+}
+
+async function readLock(config) {
+  const raw = await config.files.readText(config.lockPath, { optional: true });
+  if (raw === null) return null;
+  try {
+    const entry = JSON.parse(raw);
+    if (object(entry) && Number.isSafeInteger(entry.pid)) return { pid: entry.pid, alive: processAlive(entry.pid) };
+  } catch {}
+  return { pid: null, alive: null };
 }
 
 async function lock(config, now) {
@@ -197,127 +257,227 @@ async function lock(config, now) {
   }
   const content = JSON.stringify({ pid: process.pid, startedAt: now(), nonce: randomUUID() });
   try { await handle.writeFile(content); await handle.sync(); } finally { await handle.close(); }
-  // Stale locks are never stolen. An operator must inspect both lock and journal.
+  // Stale locks are never stolen by switch or import; `resolve` removes one
+  // only when its process is gone.
   return async () => {
     if (await readText(config.lockPath) !== content) fail('HUMAN_REVIEW');
     await unlink(config.lockPath);
   };
 }
 
+/**
+ * The display file lock the official client uses (a `.lock` directory beside
+ * `.claude.json`, kept fresh by its holder). It is taken before the lane
+ * credential is written and released after the display file is replaced, so a
+ * failure to take it happens before anything is written. A lock held by
+ * someone else, fresh or stale, is waited for and never taken over.
+ */
+async function displayLock(config, { sleep, now }) {
+  const path = `${config.lane.metadataPath}.lock`;
+  const { mkdir, rmdir, touch } = config.files;
+  for (let attempt = 1; ; attempt++) {
+    try { await mkdir(path); break; } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      if (attempt >= DISPLAY_LOCK_ATTEMPTS) fail('DISPLAY_LOCK_BUSY');
+      await sleep(DISPLAY_LOCK_WAIT_MS);
+    }
+  }
+  const timer = setInterval(() => { touch(path, new Date(now())).catch(() => {}); }, DISPLAY_LOCK_REFRESH_MS);
+  timer.unref?.();
+  let held = true;
+  return async () => {
+    if (!held) return;
+    held = false;
+    clearInterval(timer);
+    await rmdir(path).catch(error => { if (error?.code !== 'ENOENT') throw error; });
+  };
+}
+
 function planFor(command, auto) {
   if (command === 'import') return ['read-source-once', 'save-vault', 'consume-source'];
   if (command === 'next') return ['read-stored-credentials', 'fetch-usage', 'rank'];
+  if (command === 'resolve') return ['read-lane', 'confirm-owner-with-server', 'save-vault', 'replace-display-if-needed', 'reset-ledger'];
   return [...(auto ? ['read-stored-credentials', 'fetch-usage', 'rank'] : []),
     'backup', 'compare', 'replace-lane', 'replace-display', 'observe', 'commit'];
+}
+
+const network = (injected, fallback) => {
+  if (injected) return injected;
+  return async (...args) => {
+    if (inTestContext()) fail('TEST_CONTEXT');
+    return fallback(...args);
+  };
+};
+
+// A row for an account judged by its saved usage. The saved reading stands
+// until the weekly window it was taken in resets: no one uses an account
+// while it sits in the vault. A five-hour window that has reset counts as
+// empty.
+function lastKnownRow(id, saved, now, { modelFamily, fiveHourWindow }) {
+  const quota = saved?.quota;
+  if (!quota || !Number.isFinite(quota.unified7d) || !Number.isFinite(quota.unified7dReset) || quota.unified7dReset <= now) return null;
+  const fiveHour = Number.isFinite(quota.unified5h) && Number.isFinite(quota.unified5hReset) && quota.unified5hReset > now ? quota.unified5h : 0;
+  const scoped = quota.weeklyScoped.filter(limit => Number.isFinite(limit.utilization) && Number.isFinite(limit.resetAt)
+    && limit.resetAt > now && scopeMatchesModelFamily(limit, modelFamily, true));
+  const remainingFraction = Math.max(0, Math.min(...[quota.unified7d, ...scoped.map(limit => limit.utilization)].map(used => URGENCY_THRESHOLD - used)));
+  const exclusionReason = quota.unified7d >= URGENCY_THRESHOLD ? 'weekly-stop'
+    : fiveHourWindow && fiveHour >= URGENCY_THRESHOLD ? 'five-hour-stop'
+      : scoped.some(limit => limit.utilization >= URGENCY_THRESHOLD) ? 'scoped-weekly-stop' : null;
+  return {
+    accountId: id, eligible: exclusionReason === null, exclusionReason, recoveryOnly: false,
+    weekly: { usedFraction: quota.unified7d, resetAt: quota.unified7dReset },
+    ...(fiveHourWindow ? { fiveHour: { usedFraction: fiveHour, resetAt: fiveHour > 0 ? quota.unified5hReset : null } } : {}),
+    remainingFraction, requiredPace: Math.max(0, URGENCY_THRESHOLD - quota.unified7d) / ((quota.unified7dReset - now) / 3_600_000),
+  };
 }
 
 /**
  * Usage of every imported account through the existing usage endpoint, ranked
  * by the proxy's own order (account-urgency). An account whose stored access
- * token has expired, or whose usage cannot be read, is unknown and never
- * proposed; an account at or above the 97% line is excluded by the ranking.
+ * token has expired is judged by the usage saved when it last left the lane,
+ * until that weekly window resets. An account with no usable reading is never
+ * proposed; one at or above the 97% line is excluded.
  */
 async function propose({ config, ledger, store, now, fetchUsage }) {
-  const urgency = new AccountUrgency({ mode: 'shadow', now, order: config.selection.order,
-    fiveHourWindow: config.selection.fiveHourWindow });
+  const { order, fiveHourWindow, modelFamily } = config.selection;
+  const urgency = new AccountUrgency({ mode: 'shadow', now, order, fiveHourWindow });
   const ids = Object.keys(ledger.accounts).sort();
   const usage = {};
-  const quotas = {};
+  const observed = {};
+  const rows = [];
   for (const id of ids) {
-    const raw = id === ledger.laneAccount
-      ? (await stableRead(store, config.lane.service)).value
-      : vault((await stableRead(store, config.accounts[id].vaultService)).value).credential;
-    let token;
-    try { token = tokenFields(raw); } catch { usage[id] = 'unavailable'; continue; }
-    if (token.expiresAt <= now() + 60_000) { usage[id] = 'access-expired'; continue; }
+    let oauth = null;
     try {
-      const quota = applyUsagePayload(emptyQuota(), await fetchUsage(token.accessToken));
-      quotas[id] = quota;
-      urgency.observe(id, quota, 'poll');
-      usage[id] = 'observed';
-    } catch { usage[id] = 'unavailable'; }
+      oauth = id === ledger.laneAccount
+        ? credential((await stableRead(store, config.lane.service)).value).oauth
+        : vault((await stableRead(store, config.accounts[id].vaultService)).value).claudeAiOauth;
+      tokens(oauth);
+    } catch (error) {
+      if (safeError(error).code === 'KEYCHAIN_FAILED') throw error;
+      oauth = null;
+    }
+    if (oauth && oauth.expiresAt > now() + 60_000) {
+      try {
+        const quota = applyUsagePayload(emptyQuota(), await fetchUsage(oauth.accessToken));
+        urgency.observe(id, quota, 'poll');
+        observed[id] = { observedAt: now(), quota: savedQuota(quota) };
+        usage[id] = 'observed';
+        rows.push(urgency.metrics(id, false, modelFamily, quota.weeklyScoped || []));
+        continue;
+      } catch (error) {
+        if (safeError(error).code === 'TEST_CONTEXT') throw error;
+        usage[id] = 'unavailable';
+      }
+    } else usage[id] = oauth ? 'access-expired' : 'unavailable';
+    const saved = lastKnownRow(id, ledger.usage?.[id], now(), { modelFamily, fiveHourWindow });
+    if (saved) { usage[id] = 'last-known'; rows.push(saved); }
+    else rows.push(urgency.metrics(id, false, modelFamily, []));
   }
-  const rows = ids.map(id => urgency.metrics(id, false, null, quotas[id]?.weeklyScoped || []));
   const ranked = urgency.rank(rows);
   const proposed = ranked[0]?.accountId ?? null;
   return {
-    current: ledger.laneAccount, proposed, order: urgency.order,
+    current: ledger.laneAccount, proposed, order: urgency.order, modelFamily: modelFamily ?? 'other', observed,
     switchNeeded: proposed !== null && proposed !== ledger.laneAccount,
     accounts: rows.map(row => ({ account: row.accountId, usage: usage[row.accountId],
+      ...(usage[row.accountId] === 'last-known' ? { observedAt: ledger.usage[row.accountId].observedAt } : {}),
       eligible: row.eligible, exclusionReason: row.exclusionReason,
       weeklyUsed: row.weekly.usedFraction, weeklyResetAt: row.weekly.resetAt,
       ...(row.fiveHour ? { fiveHourUsed: row.fiveHour.usedFraction, fiveHourResetAt: row.fiveHour.resetAt } : {}) })),
   };
 }
 
+const publicProposal = ({ observed: _observed, ...proposal }) => proposal;
+
 /**
  * Seat swap: move per-account copies in and out of the official client's own
  * login (lane) instead of routing the client through the proxy. Everything is
  * refused unless the explicit config sets `authMode: "seat-swap"`. Without
- * `apply`, import, switch and next only return a plan: no store item is
- * created, no value is read and no file is written.
+ * `apply`, import, switch, next and resolve only return a plan: no store item
+ * is created, no value is read and no file is written.
  */
 export async function runSeatOperation({ configPath, env = process.env, command, label, apply = false, auto = false,
-  storeFactory, now = Date.now, sleep = setTimeout, fs, testTiming, home, readSettings, fetchUsage } = {}) {
+  storeFactory, now = Date.now, sleep = setTimeout, fs, testTiming, home, readSettings, fetchUsage, fetchProfile,
+  signals = process } = {}) {
   try {
     // Injection points that loosen safety exist only for the in-memory store.
     if ((testTiming !== undefined || home !== undefined) && typeof storeFactory !== 'function') fail('INVALID_CONFIG');
     if (!COMMANDS.includes(command) || (command === 'switch' && auto === (label !== undefined))
       || (command !== 'switch' && auto) || (['status', 'next'].includes(command) && label !== undefined)
-      || (command === 'import' && label === undefined)) fail('INVALID_COMMAND');
+      || (['import', 'resolve'].includes(command) && label === undefined)) fail('INVALID_COMMAND');
     const config = await loadSeatConfig(configPath, env, { fs, home });
     const timing = { marginMs: config.marginMs, watchMs: config.watchMs, pollMs: config.pollMs, ...testTiming };
     if (![timing.marginMs, timing.watchMs, timing.pollMs].every(value => Number.isSafeInteger(value) && value > 0)
       || timing.pollMs > timing.watchMs || timing.watchMs >= timing.marginMs) fail('INVALID_CONFIG');
     const { readText, fileInfo, atomicWrite } = config.files;
     if (label !== undefined && !Object.hasOwn(config.accounts, label)) fail('INVALID_COMMAND');
-    await pending(config);
-    let ledger = await readLedger(config);
-    if (ledger?.reviewRequired || Object.values(ledger?.accounts || {}).some(entry => entry.needsReview)) fail('HUMAN_REVIEW');
+    const usageRequest = network(fetchUsage, defaultFetchUsage);
+    const profileRequest = network(fetchProfile, defaultFetchProfile);
     const proxyEnv = await detectProxyEnv(config.lane, env, readSettings ? { readFile: readSettings } : {});
-    if (command !== 'status' && !apply) {
-      return { status: 'planned', dryRun: true, command, ...(label !== undefined ? { label } : {}),
-        ...(auto ? { auto: true } : {}), steps: planFor(command, auto), proxyEnv };
+    const openStore = () => {
+      const store = storeFactory ? storeFactory(config) : new MacOSStore(config);
+      if (testTiming !== undefined && !(store instanceof MemoryStore)) fail('INVALID_CONFIG');
+      return store;
+    };
+
+    if (command === 'status') return await status({ config, openStore, proxyEnv });
+
+    if (command === 'resolve') {
+      // Resolve is for a stopped state: it reads the ledger structure but not
+      // its review flags, and an unfinished journal does not block it.
+      const ledger = await readLedger(config);
+      if (!ledger?.accounts[label]) fail('INITIAL_IMPORT_REQUIRED');
+      if (!apply) return { status: 'planned', dryRun: true, command, label, steps: planFor(command), proxyEnv };
+    } else {
+      await pending(config);
+      const ledger = await readLedger(config);
+      if (ledger?.reviewRequired || Object.values(ledger?.accounts || {}).some(entry => entry.needsReview)) fail('HUMAN_REVIEW');
+      if (!apply) {
+        return { status: 'planned', dryRun: true, command, ...(label !== undefined ? { label } : {}),
+          ...(auto ? { auto: true } : {}), steps: planFor(command, auto), proxyEnv };
+      }
     }
     // The official client bypasses its stored login while an override is set,
     // so moving that login would change nothing it uses.
     if (['import', 'switch'].includes(command) && proxyEnv.active) fail('PROXY_ENV_ACTIVE');
-    const store = storeFactory ? storeFactory(config) : new MacOSStore(config);
-    if (testTiming !== undefined && !(store instanceof MemoryStore)) fail('INVALID_CONFIG');
-    if (command === 'status') {
-      if (await fileInfo(config.lockPath, { optional: true })) fail('LOCKED');
-      const items = [];
-      for (const service of [config.lane.service, ...Object.values(config.accounts).flatMap(account => [account.sourceService, account.vaultService]),
-        ...(ledger?.quarantines || []).map(entry => entry.service)]) {
-        if (items.some(item => item.service === service)) continue;
-        items.push({ service, ...await attributes(store, service) });
-      }
-      await pending(config);
-      if (await fileInfo(config.lockPath, { optional: true })) fail('LOCKED');
-      if (!isDeepStrictEqual(ledger, await readLedger(config))) fail('LANE_CONFLICT');
-      const laneTimestampMismatch = ledger !== null && (!items[0].exists || items[0].updatedAt !== ledger.updatedAt);
-      return { status: 'status', authMode: config.authMode, lane: { service: config.lane.service, official: true },
-        ledger, items, laneTimestampMismatch, proxyEnv };
-    }
+    const store = openStore();
+
+    let ledger = await readLedger(config);
     let proposal = null;
     if (command === 'next' || auto) {
       if (!ledger) fail('INITIAL_IMPORT_REQUIRED');
-      if (!fetchUsage && inTestContext()) fail('TEST_CONTEXT');
       if (await fileInfo(config.lockPath, { optional: true })) fail('LOCKED');
-      proposal = await propose({ config, ledger, store, now, fetchUsage: fetchUsage || defaultFetchUsage });
+      proposal = await propose({ config, ledger, store, now, fetchUsage: usageRequest });
       await pending(config);
       if (!isDeepStrictEqual(ledger, await readLedger(config))) fail('LANE_CONFLICT');
-      if (command === 'next') return { status: 'proposal', ...proposal };
-      if (!proposal.switchNeeded) return { status: 'unchanged', ...proposal };
+      if (proposal.proposed === null) return { status: 'no-candidate', ...publicProposal(proposal) };
+      if (command === 'next') return { status: 'proposal', ...publicProposal(proposal) };
+      if (!proposal.switchNeeded) return { status: 'unchanged', ...publicProposal(proposal) };
       label = proposal.proposed;
     }
+
+    if (command === 'resolve') {
+      const held = await readLock(config);
+      if (held !== null) {
+        // Only a lock whose process is gone is removed, and only here.
+        if (held.alive !== false) fail('LOCKED');
+        await config.files.unlink(config.lockPath);
+      }
+    }
     const release = await lock(config, now);
+    // An interrupt stops the operation at the next stage boundary or watch
+    // interval: the lock is released and the journal is left unfinished.
+    let interrupted = false;
+    const onSignal = () => { interrupted = true; };
+    signals.on?.('SIGINT', onSignal); signals.on?.('SIGTERM', onSignal);
+    const stopIfInterrupted = () => { if (interrupted) fail('INTERRUPTED'); };
+    let releaseDisplay = null;
     try {
-      await pending(config);
+      if (command !== 'resolve') await pending(config);
       ledger = await readLedger(config);
-      if (ledger?.reviewRequired) fail('HUMAN_REVIEW');
+      if (command !== 'resolve' && ledger?.reviewRequired) fail('HUMAN_REVIEW');
       const operationId = randomUUID();
       const journal = async (stage, complete = false) => {
+        if (!complete) stopIfInterrupted();
         await atomicWrite(config.journalPath, JSON.stringify({ operationId, command, label,
           laneService: config.lane.service, stage, complete, at: now() }));
       };
@@ -329,6 +489,17 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       const saveLedger = () => atomicWrite(config.ledgerPath, JSON.stringify(ledger));
       const finish = async () => { await journal('finish'); await log('completed'); await journal('finish', true); };
       const readMetadata = path => readText(path, { maxBytes: METADATA_MAX_BYTES });
+      const verifiedWrite = async (service, value) => {
+        await store.write(service, value);
+        if (await store.read(service) !== value) fail('VERIFY_FAILED');
+      };
+      // Overwriting an account's vault item first keeps what it held in that
+      // account's single `previous-` item.
+      const writeVault = async (id, payload) => {
+        const current = await stableRead(store, config.accounts[id].vaultService, true);
+        if (current.value !== null && current.value !== payload) await verifiedWrite(config.accounts[id].previousService, current.value);
+        await verifiedWrite(config.accounts[id].vaultService, payload);
+      };
       const quarantine = async (errorCode, ids, detected) => {
         if (detected === undefined) detected = await stableRead(store, config.lane.service, true);
         await journal('quarantine');
@@ -342,8 +513,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
             if (!(await attributes(store, service)).exists) break;
             if (suffix === 999) fail('VAULT_OCCUPIED');
           }
-          await store.write(service, snapshot.value);
-          if (await store.read(service) !== snapshot.value) fail('VERIFY_FAILED');
+          await verifiedWrite(service, snapshot.value);
           ledger.quarantines.push({ service, at: now() });
           preserved.add(snapshot.value);
         };
@@ -354,97 +524,143 @@ export async function runSeatOperation({ configPath, env = process.env, command,
         await journal('review-ledger'); await saveLedger(); await log('review-required');
         fail(errorCode);
       };
-      const checkExpectedLane = async () => {
-        const current = await attributes(store, config.lane.service);
-        if (!current.exists || current.updatedAt !== ledger.updatedAt) {
-          await quarantine('LANE_CHANGED', Object.keys(ledger.accounts));
+      const otherOauths = async excluded => {
+        const result = [];
+        for (const other of Object.keys(ledger.accounts)) {
+          if (other !== excluded) result.push(vault((await stableRead(store, config.accounts[other].vaultService)).value).claudeAiOauth);
         }
+        return result;
       };
       const account = config.accounts[label];
+
+      if (command === 'resolve') {
+        // A person has looked at the stopped state and says which account the
+        // lane holds. The server must agree before anything is written.
+        const lane = await stableRead(store, config.lane.service);
+        refuseOverflow(lane.value);
+        const laneOauth = credential(lane.value).oauth;
+        expiry(laneOauth, now(), 0);
+        const stored = vault((await stableRead(store, account.vaultService)).value);
+        if (!await ownedBy(laneOauth, stored.oauthAccount, profileRequest)) fail('IDENTITY_MISMATCH');
+        const metadata = display(await readMetadata(config.lane.metadataPath));
+        const displayMatches = sameIdentity(metadata.oauthAccount, stored.oauthAccount);
+        if (!displayMatches) releaseDisplay = await displayLock(config, { sleep, now });
+        await journal('resolve');
+        await writeVault(label, vaultPayload(laneOauth, displayMatches ? metadata.oauthAccount : stored.oauthAccount));
+        if (!displayMatches) {
+          const currentRaw = await readMetadata(config.lane.metadataPath);
+          const replacement = JSON.stringify({ ...display(currentRaw), oauthAccount: stored.oauthAccount }, null, 2) + '\n';
+          await atomicWrite(config.lane.metadataPath, replacement, { expected: currentRaw, maxBytes: METADATA_MAX_BYTES });
+          await releaseDisplay(); releaseDisplay = null;
+        }
+        const previousOwner = ledger.laneAccount;
+        for (const [id, entry] of Object.entries(ledger.accounts)) {
+          entry.owner = id === label ? 'lane' : `vault:${config.accounts[id].vaultService}`;
+          entry.needsReview = false;
+          if (id === label || id === previousOwner) entry.generation++;
+        }
+        ledger.laneAccount = label; ledger.updatedAt = lane.updatedAt; ledger.reviewRequired = false;
+        await saveLedger(); await log('resolved'); await finish();
+        return { status: 'resolved', label, displayReplaced: !displayMatches };
+      }
+
       if (command === 'import') {
+        // Everything that only reads comes before the first journal entry, so
+        // a refusal here leaves nothing to review.
         if (ledger?.accounts[label]?.sourceConsumed) fail('SOURCE_CONSUMED');
         if (!ledger && label !== config.initialAccount) fail('INITIAL_IMPORT_REQUIRED');
-        if (ledger) await checkExpectedLane();
+        if (ledger) {
+          // The lane must still hold what the ledger's lane account has in the
+          // vault. A refresh since then is brought in with `resolve` (or the
+          // next switch); it is not a reason to quarantine.
+          const lane = tryCredential((await stableRead(store, config.lane.service)).value);
+          const owner = vault((await stableRead(store, config.accounts[ledger.laneAccount].vaultService)).value);
+          if (!lane || !isDeepStrictEqual(lane.oauth, owner.claudeAiOauth)) fail('LANE_SYNC_REQUIRED');
+        }
         if ((await attributes(store, account.vaultService)).exists) fail('VAULT_OCCUPIED');
-        await journal('import-read');
         const source = await stableRead(store, account.sourceService);
-        const sourceMetadata = oauth(await readMetadata(account.sourceMetadataPath));
+        const sourceMetadata = display(await readMetadata(account.sourceMetadataPath));
         refuseOverflow(source.value);
-        expiry(source.value, now(), timing.marginMs);
+        const sourceOauth = credential(source.value).oauth;
+        expiry(sourceOauth, now(), timing.marginMs);
         let initialLane;
         let initialMetadataRaw;
         if (!ledger) {
           initialLane = await stableRead(store, config.lane.service);
           initialMetadataRaw = await readMetadata(config.lane.metadataPath);
-          const laneMetadata = oauth(initialMetadataRaw);
-          if (initialLane.value !== source.value || !isDeepStrictEqual(laneMetadata.oauthAccount, sourceMetadata.oauthAccount)) fail('INITIAL_MISMATCH');
-          ledger = emptyLedger(config); ledger.updatedAt = initialLane.updatedAt;
+          if (!isDeepStrictEqual(credential(initialLane.value).oauth, sourceOauth)
+            || !isDeepStrictEqual(display(initialMetadataRaw).oauthAccount, sourceMetadata.oauthAccount)) fail('INITIAL_MISMATCH');
         }
+        await journal('import-read');
+        if (!ledger) { ledger = emptyLedger(config); ledger.updatedAt = initialLane.updatedAt; }
         await journal('import-vault');
-        const payload = JSON.stringify({ credential: source.value, oauthAccount: sourceMetadata.oauthAccount });
-        await store.write(account.vaultService, payload);
-        if (await store.read(account.vaultService) !== payload) fail('VERIFY_FAILED');
+        await verifiedWrite(account.vaultService, vaultPayload(sourceOauth, sourceMetadata.oauthAccount));
         const sourceAfter = await stableRead(store, account.sourceService);
-        if (sourceAfter.value !== source.value || sourceAfter.updatedAt !== source.updatedAt
-          || !isDeepStrictEqual(oauth(await readMetadata(account.sourceMetadataPath)).oauthAccount, sourceMetadata.oauthAccount)) fail('LANE_CONFLICT');
+        if (!isDeepStrictEqual(credential(sourceAfter.value).oauth, sourceOauth) || sourceAfter.updatedAt !== source.updatedAt
+          || !isDeepStrictEqual(display(await readMetadata(account.sourceMetadataPath)).oauthAccount, sourceMetadata.oauthAccount)) fail('LANE_CONFLICT');
         if (initialLane) {
           const laneAfter = await stableRead(store, config.lane.service);
           if (laneAfter.value !== initialLane.value || laneAfter.updatedAt !== initialLane.updatedAt) fail('LANE_CONFLICT');
           if (await readMetadata(config.lane.metadataPath) !== initialMetadataRaw) fail('METADATA_CONFLICT');
-        } else await checkExpectedLane();
+        }
         ledger.accounts[label] = { owner: label === ledger.laneAccount ? 'lane' : `vault:${account.vaultService}`,
           generation: 1, sourceConsumed: true, sourceOwner: 'source-consumed', needsReview: false,
           sourceService: account.sourceService, vaultService: account.vaultService };
         await journal('import-commit'); await saveLedger(); await finish();
         return { status: 'imported', label, sourceConsumed: true };
       }
+
       if (!ledger || !ledger.accounts[label] || ledger.accounts[label].owner !== `vault:${account.vaultService}`) fail('INITIAL_IMPORT_REQUIRED');
       const outgoingLabel = ledger.laneAccount;
       const outgoing = config.accounts[outgoingLabel];
       const lane = await stableRead(store, config.lane.service, true);
       const outgoingSnapshot = vault((await stableRead(store, outgoing.vaultService)).value);
-      // With acceptRefresh, a lane value that is a later generation of the
-      // outgoing account is the official client's own refresh and is saved
-      // back. Anything else is treated as an unexpected write.
-      const otherCredentials = async excluded => {
-        const result = [];
-        for (const other of Object.keys(ledger.accounts)) {
-          if (other !== excluded) result.push(vault((await stableRead(store, config.accounts[other].vaultService)).value).credential);
-        }
-        return result;
-      };
+      const laneCredential = lane.changed ? null : tryCredential(lane.value);
+      if (!laneCredential) await quarantine('UNEXPECTED_LANE_WRITE', Object.keys(ledger.accounts), lane);
+      const laneOauth = laneCredential.oauth;
+      // A lane that still holds the outgoing account's `claudeAiOauth` is as
+      // expected, whatever else in the item changed. A different value is
+      // accepted only with acceptRefresh, as a later generation of the
+      // outgoing account that the server confirms is that account's.
       let refreshed = false;
-      if (config.acceptRefresh && !lane.changed && lane.value !== null
-        && lane.value !== outgoingSnapshot.credential && later(lane.updatedAt, ledger.updatedAt)) {
-        refreshed = acceptableRefresh(lane.value, outgoingSnapshot.credential, await otherCredentials(outgoingLabel));
-      }
-      if (!refreshed) {
-        if (lane.changed || lane.value !== outgoingSnapshot.credential) await quarantine('UNEXPECTED_LANE_WRITE', Object.keys(ledger.accounts), lane);
-        if (lane.updatedAt !== ledger.updatedAt) await quarantine('LANE_CHANGED', [outgoingLabel], lane);
+      if (!isDeepStrictEqual(laneOauth, outgoingSnapshot.claudeAiOauth)) {
+        refreshed = config.acceptRefresh && later(lane.updatedAt, ledger.updatedAt)
+          && acceptableRefresh(laneOauth, outgoingSnapshot.claudeAiOauth, await otherOauths(outgoingLabel))
+          && await ownedBy(laneOauth, outgoingSnapshot.oauthAccount, profileRequest);
+        if (!refreshed) await quarantine('UNEXPECTED_LANE_WRITE', Object.keys(ledger.accounts), lane);
       }
       const incoming = await stableRead(store, account.vaultService);
       const saved = vault(incoming.value);
       const metadataPath = config.lane.metadataPath;
       const metadataRaw = await readMetadata(metadataPath);
-      const metadata = oauth(metadataRaw);
+      const metadata = display(metadataRaw);
       // With acceptRefresh the official client may rewrite other fields of the
       // display file at any time, so only the identity fields must still match.
-      if (config.acceptRefresh ? !sameIdentity(metadata.oauthAccount, outgoingSnapshot.oauthAccount)
-        : !isDeepStrictEqual(metadata.oauthAccount, outgoingSnapshot.oauthAccount)) fail('METADATA_CONFLICT');
-      refuseOverflow(lane.value); refuseOverflow(saved.credential);
+      const outgoingDisplay = current => (config.acceptRefresh ? sameIdentity(current.oauthAccount, outgoingSnapshot.oauthAccount)
+        : isDeepStrictEqual(current.oauthAccount, outgoingSnapshot.oauthAccount));
+      if (!outgoingDisplay(metadata)) fail('METADATA_CONFLICT');
+      refuseOverflow(lane.value);
+      if (saved.claudeAiOauth.keychainOverflow != null) fail('OVERFLOW_UNSUPPORTED');
       const incomingOptions = { allowExpiredAccess: config.acceptRefresh };
       const laneGuardMs = config.acceptRefresh ? Math.max(timing.marginMs, OUTGOING_REFRESH_GUARD_MS) : timing.marginMs;
-      expiry(lane.value, now(), laneGuardMs); expiry(saved.credential, now(), timing.marginMs, incomingOptions);
+      expiry(laneOauth, now(), laneGuardMs); expiry(saved.claudeAiOauth, now(), timing.marginMs, incomingOptions);
+      // The outgoing account's usage is kept for when its stored access token
+      // has expired. A failed reading changes nothing.
+      let outgoingUsage = proposal?.observed?.[outgoingLabel] ?? null;
+      if (!outgoingUsage && (fetchUsage || !inTestContext())) {
+        try {
+          const quota = applyUsagePayload(emptyQuota(), await usageRequest(laneOauth.accessToken));
+          outgoingUsage = { observedAt: now(), quota: savedQuota(quota) };
+        } catch {}
+      }
+      releaseDisplay = await displayLock(config, { sleep, now });
       await journal('backup-outgoing');
       if (refreshed) await log('refresh-accepted');
-      const backup = JSON.stringify({ credential: lane.value, oauthAccount: metadata.oauthAccount });
-      await store.write(outgoing.vaultService, backup);
-      if (await store.read(outgoing.vaultService) !== backup) fail('VERIFY_FAILED');
+      await writeVault(outgoingLabel, vaultPayload(laneOauth, metadata.oauthAccount));
       await journal('compare-lane');
-      const compared = await stableRead(store, config.lane.service);
-      if (compared.value !== lane.value || compared.updatedAt !== lane.updatedAt) fail('LANE_CONFLICT');
-      if (config.acceptRefresh ? !sameIdentity(oauth(await readMetadata(metadataPath)).oauthAccount, outgoingSnapshot.oauthAccount)
-        : await readMetadata(metadataPath) !== metadataRaw) fail('METADATA_CONFLICT');
+      const compared = tryCredential((await stableRead(store, config.lane.service)).value);
+      if (!compared || !isDeepStrictEqual(compared.oauth, laneOauth)) fail('LANE_CONFLICT');
+      if (!outgoingDisplay(display(await readMetadata(metadataPath)))) fail('METADATA_CONFLICT');
       const incomingAfter = await stableRead(store, account.vaultService);
       if (incomingAfter.value !== incoming.value || incomingAfter.updatedAt !== incoming.updatedAt) fail('LANE_CONFLICT');
       // Everything that is not a store read or write happens before the final
@@ -453,27 +669,28 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       // fresh clock reading, so a slow journal write cannot push the lane into
       // the guard window unnoticed.
       await journal('write-lane');
-      expiry(lane.value, now(), laneGuardMs); expiry(saved.credential, now(), timing.marginMs, incomingOptions);
-      // Best effort: the official client does not share this lock.
+      expiry(laneOauth, now(), laneGuardMs); expiry(saved.claudeAiOauth, now(), timing.marginMs, incomingOptions);
+      // Best effort: the official client does not share the store's last gap.
       const finalCompare = await stableRead(store, config.lane.service);
-      if (finalCompare.value !== lane.value || finalCompare.updatedAt !== lane.updatedAt) fail('LANE_CONFLICT');
-      const receipt = await store.write(config.lane.service, saved.credential, { expectedUpdatedAt: finalCompare.updatedAt });
+      if (!isDeepStrictEqual(credential(finalCompare.value).oauth, laneOauth)) fail('LANE_CONFLICT');
+      const laneValue = laneWith(finalCompare.value, saved.claudeAiOauth);
+      const receipt = await store.write(config.lane.service, laneValue, { expectedUpdatedAt: finalCompare.updatedAt });
       await journal('verify-lane');
       const written = await stableRead(store, config.lane.service, true);
       if (!object(receipt) || typeof receipt.written !== 'boolean') fail('OPERATION_FAILED');
       if (!receipt.written || receipt.beforeUpdatedAt !== finalCompare.updatedAt || receipt.updatedAt !== written.updatedAt
-        || written.changed || written.value !== saved.credential) await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], written);
+        || written.changed || written.value !== laneValue) await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], written);
       await log('display-transition-started');
       await journal('write-metadata');
       // Only `oauthAccount` is replaced; every other key is kept. The rename is
       // conditional on the file still holding what was just read. With
-      // acceptRefresh a concurrent rewrite by the official client is read again
-      // (a bounded number of times) as long as it still shows the outgoing
-      // identity; without it, any change stops the switch.
+      // acceptRefresh a concurrent rewrite is read again (a bounded number of
+      // times) as long as it still shows the outgoing identity; without it, any
+      // change stops the switch.
       let replacement;
       for (let attempt = 1; ; attempt++) {
         const currentRaw = attempt === 1 ? metadataRaw : await readMetadata(metadataPath);
-        const current = oauth(currentRaw);
+        const current = display(currentRaw);
         if (attempt > 1 && !sameIdentity(current.oauthAccount, outgoingSnapshot.oauthAccount)) fail('METADATA_CONFLICT');
         current.oauthAccount = saved.oauthAccount;
         replacement = JSON.stringify(current, null, 2) + '\n';
@@ -484,58 +701,120 @@ export async function runSeatOperation({ configPath, env = process.env, command,
           if (!config.acceptRefresh || safeError(error).code !== 'METADATA_CONFLICT' || attempt >= METADATA_ATTEMPTS) throw error;
         }
       }
-      if (config.acceptRefresh ? !sameIdentity(oauth(await readMetadata(metadataPath)).oauthAccount, saved.oauthAccount)
+      if (config.acceptRefresh ? !sameIdentity(display(await readMetadata(metadataPath)).oauthAccount, saved.oauthAccount)
         : await readMetadata(metadataPath) !== replacement) fail('METADATA_CONFLICT');
+      await releaseDisplay(); releaseDisplay = null;
       await log('display-transition-finished');
       await journal('watch-lane');
       // With acceptRefresh the incoming value may move forward once during the
       // watch: an account stored with an expired access token is refreshed by
       // the official client on its first request.
-      const incomingNeedsRefresh = config.acceptRefresh && tokenFields(saved.credential).expiresAt <= now() + timing.marginMs;
-      let current = { value: saved.credential, updatedAt: written.updatedAt };
+      const incomingNeedsRefresh = config.acceptRefresh && tokens(saved.claudeAiOauth).expiresAt <= now() + timing.marginMs;
+      let current = { oauth: saved.claudeAiOauth, updatedAt: written.updatedAt };
       let refreshedInWatch = false;
-      // Keep the incoming account's stored copy equal to the lane so the next
-      // switch sees no difference.
-      const syncCopy = async (credential, oauthAccount) => {
-        const copy = JSON.stringify({ credential, oauthAccount });
-        await store.write(account.vaultService, copy);
-        if (await store.read(account.vaultService) !== copy) fail('VERIFY_FAILED');
+      const watchAttributes = async () => {
+        for (let attempt = 1; ; attempt++) {
+          try { return await attributes(store, config.lane.service); } catch (error) {
+            if (safeError(error).code !== 'KEYCHAIN_FAILED' || attempt >= WATCH_READ_ATTEMPTS) throw error;
+            await sleep(WATCH_RETRY_MS);
+          }
+        }
       };
       // A fixed number of intervals: an injected clock cannot disable observation.
       for (let remaining = timing.watchMs; remaining > 0;) {
         const interval = Math.min(remaining, timing.pollMs);
         await sleep(interval); remaining -= interval;
-        const observed = await attributes(store, config.lane.service);
-        if (!observed.exists || observed.updatedAt !== current.updatedAt) {
-          const detected = await stableRead(store, config.lane.service, true);
-          if (!(incomingNeedsRefresh && !refreshedInWatch && !detected.changed && detected.value !== null
-            && acceptableRefresh(detected.value, current.value, await otherCredentials(label)))) {
-            await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], detected);
-          }
-          // The display identity must still be the incoming account's before
-          // its stored copy is replaced.
-          const displayNow = oauth(await readMetadata(metadataPath)).oauthAccount;
-          if (!sameIdentity(displayNow, saved.oauthAccount)) await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], detected);
-          await syncCopy(detected.value, displayNow);
-          current = { value: detected.value, updatedAt: detected.updatedAt };
-          refreshedInWatch = true;
-          await log('watch-refresh-accepted');
+        stopIfInterrupted();
+        const observed = await watchAttributes();
+        if (observed.exists && observed.updatedAt === current.updatedAt) continue;
+        const detected = await stableRead(store, config.lane.service, true);
+        const detectedCredential = detected.changed ? null : tryCredential(detected.value);
+        // A rewrite that left `claudeAiOauth` alone is not a lane write.
+        if (detectedCredential && isDeepStrictEqual(detectedCredential.oauth, current.oauth)) {
+          current = { ...current, updatedAt: detected.updatedAt };
+          continue;
         }
+        if (!(incomingNeedsRefresh && !refreshedInWatch && detectedCredential
+          && acceptableRefresh(detectedCredential.oauth, current.oauth, await otherOauths(label))
+          && await ownedBy(detectedCredential.oauth, saved.oauthAccount, profileRequest))) {
+          await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], detected);
+        }
+        // The display identity must still be the incoming account's before
+        // its stored copy is replaced.
+        const displayNow = display(await readMetadata(metadataPath)).oauthAccount;
+        if (!sameIdentity(displayNow, saved.oauthAccount)) await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], detected);
+        await writeVault(label, vaultPayload(detectedCredential.oauth, displayNow));
+        current = { oauth: detectedCredential.oauth, updatedAt: detected.updatedAt };
+        refreshedInWatch = true;
+        await log('watch-refresh-accepted');
       }
       await journal('commit-ledger');
       const final = await stableRead(store, config.lane.service, true);
-      if (final.changed || final.value !== current.value || final.updatedAt !== current.updatedAt) await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], final);
+      const finalCredential = final.changed ? null : tryCredential(final.value);
+      if (!finalCredential || !isDeepStrictEqual(finalCredential.oauth, current.oauth)) await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], final);
       if (config.acceptRefresh) {
-        const displayFinal = oauth(await readMetadata(metadataPath)).oauthAccount;
+        const displayFinal = display(await readMetadata(metadataPath)).oauthAccount;
         if (!sameIdentity(displayFinal, saved.oauthAccount)) fail('METADATA_CONFLICT');
-        if (refreshedInWatch) await syncCopy(current.value, displayFinal);
+        if (refreshedInWatch) await writeVault(label, vaultPayload(current.oauth, displayFinal));
       } else if (await readMetadata(metadataPath) !== replacement) fail('METADATA_CONFLICT');
       ledger.accounts[outgoingLabel].owner = `vault:${outgoing.vaultService}`;
       ledger.accounts[outgoingLabel].generation++;
       ledger.accounts[label].owner = 'lane'; ledger.accounts[label].generation++;
       ledger.laneAccount = label; ledger.updatedAt = final.updatedAt;
+      if (outgoingUsage) ledger.usage[outgoingLabel] = outgoingUsage;
       await saveLedger(); await finish();
       return { status: 'switched', label, verified: true, observed: true, ...(proposal ? { from: proposal.current, auto: true } : {}) };
-    } finally { await release(); }
+    } finally {
+      signals.off?.('SIGINT', onSignal); signals.off?.('SIGTERM', onSignal);
+      try { if (releaseDisplay) await releaseDisplay(); } finally { await release(); }
+    }
   } catch (error) { throw safeError(error); }
+}
+
+/**
+ * Read-only. A healthy state returns the ledger and item attributes. A stopped
+ * state (unfinished journal, review flags, a lock, an unreadable ledger) is
+ * described instead of refused: the stage, the account the ledger places in
+ * the lane, item modification times and whether the lock's process is alive.
+ */
+async function status({ config, openStore, proxyEnv }) {
+  const { fileInfo } = config.files;
+  const reasons = [];
+  let journal = null;
+  try {
+    const entry = await readJournal(config);
+    if (entry && entry.complete !== true) {
+      reasons.push('unfinished-journal');
+      journal = { stage: STAGES.includes(entry.stage) ? entry.stage : 'unknown',
+        command: COMMANDS.includes(entry.command) ? entry.command : 'unknown',
+        account: typeof entry.label === 'string' && Object.hasOwn(config.accounts, entry.label) ? entry.label : null,
+        at: Number.isSafeInteger(entry.at) ? entry.at : null };
+    }
+  } catch { reasons.push('unreadable-journal'); }
+  let ledger = null;
+  try { ledger = await readLedger(config); } catch { reasons.push('unreadable-ledger'); }
+  if (ledger?.reviewRequired || Object.values(ledger?.accounts || {}).some(entry => entry.needsReview)) reasons.push('review-required');
+  let held = null;
+  try { held = await readLock(config); } catch { held = { pid: null, alive: null }; }
+  if (held) reasons.push('locked');
+  const store = openStore();
+  const items = [];
+  for (const service of [config.lane.service, ...Object.values(config.accounts).flatMap(account => [account.sourceService, account.vaultService, account.previousService]),
+    ...(ledger?.quarantines || []).map(entry => entry.service)]) {
+    if (items.some(item => item.service === service)) continue;
+    items.push({ service, ...await attributes(store, service) });
+  }
+  const laneTimestampMismatch = ledger !== null && (!items[0].exists || items[0].updatedAt !== ledger.updatedAt);
+  const base = { authMode: config.authMode, lane: { service: config.lane.service, official: true }, items, laneTimestampMismatch, proxyEnv };
+  if (reasons.length > 0) {
+    return { status: 'blocked', reasons, journal, lock: held,
+      laneAccount: ledger?.laneAccount ?? null, reviewRequired: ledger?.reviewRequired ?? null,
+      needsReview: Object.entries(ledger?.accounts || {}).filter(([, entry]) => entry.needsReview).map(([id]) => id),
+      quarantines: ledger?.quarantines ?? [], ...base };
+  }
+  // A healthy reading must not mix two operations' states.
+  await pending(config);
+  if (await fileInfo(config.lockPath, { optional: true })) fail('LOCKED');
+  if (!isDeepStrictEqual(ledger, await readLedger(config))) fail('LANE_CONFLICT');
+  return { status: 'status', ledger, ...base };
 }

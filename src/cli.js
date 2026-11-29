@@ -373,7 +373,7 @@ export function helpText() {
   claude-rotator server
   claude-rotator credential-swap serve --config <path>
   claude-rotator credential-swap refresh-supervisor --config <path> [--apply]
-  claude-rotator seat status|import|switch|next [--config <path>] [--apply]
+  claude-rotator seat status|import|switch|next|resolve [--config <path>] [--apply]
   claude-rotator status
   claude-rotator monitor
   claude-rotator switch <account>
