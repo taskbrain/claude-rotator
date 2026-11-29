@@ -1408,7 +1408,8 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 Claude Code をプロキシ経由にせず、公式のログインの保存先（ログイン Keychain の `Claude Code-credentials`〈`CLAUDE_CONFIG_DIR` 指定時は接尾辞つきの名前〉と `.claude.json` の `oauthAccount`）を口座ごとの控えと入れ替えて、起動中・新規の `claude` を公式の接続のまま別の口座へ切り替えます。
 
 - 有効にするには、別の設定ファイル（`--config <path>` か `CLAUDE_ROTATOR_SEAT_CONFIG`）に `"authMode": "seat-swap"` を書きます。プロキシの `config.json` は読みも書きもしません。
-- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next`。`--apply` を付けない限り計画を表示するだけで、Keychain の値の読取・書込やファイルの書込をしません。
+- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next | resolve --lane-account <id>`。`--apply` を付けない限り計画を表示するだけで、Keychain の値の読取・書込やファイルの書込をしません。
+- 公式クライアントが更新したログインは、新しいトークンでプロフィールを問い合わせて口座が一致したときだけ、その口座の控えへ書き戻します。止まったときは `seat status` が状況を示し、確かめた後に `seat resolve` で戻せます。
 - 口座の控えは `claude-rotator-seat:<id>` という別の名前で保存し、プロキシの口座（`claude-rotator:<id>`）とは重なりません。
 - `settings.json` や環境に `ANTHROPIC_BASE_URL` などの上書きがある間は、公式のログインが使われないため `import`・`switch` を拒否します（値は表示しません）。
 - `next` はプロキシと同じ順序の規則（週の枠のリセットが近い順など）で次の口座を提案し、上限に近い口座や使用量の分からない口座は提案しません。
@@ -2935,7 +2936,8 @@ Off by default and macOS only. The proxy mode is unchanged.
 Instead of routing Claude Code through the proxy, seat swap moves per-account copies in and out of the official client's own login (the login Keychain item `Claude Code-credentials`, or its suffixed name under `CLAUDE_CONFIG_DIR`, and `oauthAccount` in `.claude.json`), so running and new `claude` sessions switch accounts while staying on the official connection.
 
 - Enable it with a separate config file (`--config <path>` or `CLAUDE_ROTATOR_SEAT_CONFIG`) that sets `"authMode": "seat-swap"`. The proxy's `config.json` is never read or written.
-- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next`. Without `--apply` it only prints a plan: no Keychain value is read or written and no file is written.
+- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next | resolve --lane-account <id>`. Without `--apply` it only prints a plan: no Keychain value is read or written and no file is written.
+- A login the official client refreshed is saved back to an account only after the profile endpoint, asked with the new token, confirms that account. After a stop, `seat status` describes the state and `seat resolve` restores it once you have checked it.
 - Per-account copies are stored as `claude-rotator-seat:<id>` and never share a name with the proxy's accounts (`claude-rotator:<id>`).
 - While `settings.json` or the environment sets an override such as `ANTHROPIC_BASE_URL`, the official login is not used, so `import` and `switch` refuse (values are never shown).
 - `next` proposes the next account with the proxy's own ordering (earliest weekly reset first, and so on) and never proposes an account near its limit or with unknown usage.
