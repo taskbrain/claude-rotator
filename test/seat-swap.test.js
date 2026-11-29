@@ -280,9 +280,9 @@ test('acceptRefresh is on unless the config turns it off', async t => {
 
 function spyFs(s) {
   const touched = [];
-  const fs = Object.fromEntries(['lstat', 'realpath', 'open', 'rename', 'unlink', 'mkdir', 'rmdir', 'utimes'].map(method => [method, async (...args) => {
+  const fs = Object.fromEntries(['lstat', 'realpath', 'open', 'rename', 'link', 'unlink', 'mkdir', 'rmdir', 'utimes'].map(method => [method, async (...args) => {
     touched.push(resolve(String(args[0])));
-    if (method === 'rename') touched.push(resolve(String(args[1])));
+    if (method === 'rename' || method === 'link') touched.push(resolve(String(args[1])));
     return filesystem[method](...args);
   }]));
   return { fs, touched };
@@ -1199,11 +1199,11 @@ test('a change during the watch is treated as an unexpected write when the incom
   assert.equal((await s.ledger()).reviewRequired, true);
 });
 
-test('a change during the watch that carries an overflow marker is an unexpected write', async t => {
+test('a change during the watch that carries an overflow marker is quarantined', async t => {
   const { s, switchWith } = await expiredIncoming(t);
   const split = JSON.stringify({ claudeAiOauth: { accessToken: `${s.marker}-beta-split`,
     refreshToken: `${s.marker}-refresh-beta-split`, expiresAt: s.now + 120_000_000, keychainOverflow: { slot: 1 } } });
-  await assert.rejects(switchWith([split]), { code: 'UNEXPECTED_LANE_WRITE' });
+  await assert.rejects(switchWith([split]), { code: 'OVERFLOW_UNSUPPORTED' });
   assert.equal((await s.ledger()).reviewRequired, true);
 });
 
@@ -1293,17 +1293,26 @@ test('a refresh the server attributes to another account is quarantined and the 
   s.assertLatestPreserved();
 });
 
-for (const [name, profile] of [['fails', async () => { throw new Error('network down'); }],
-  ['has no identity', async () => ({ accountUuid: null, email: null })],
-  ['matches only by e-mail of another account', async () => ({ accountUuid: null, email: 'alpha@example.test' })]]) {
+for (const [name, profile, code] of [['fails', async () => { throw new Error('network down'); }, 'PROFILE_UNAVAILABLE'],
+  ['has no identity', async () => ({ accountUuid: null, email: null }), 'PROFILE_UNAVAILABLE'],
+  ['matches only by e-mail of another account', async () => ({ accountUuid: null, email: 'alpha@example.test' }), 'UNEXPECTED_LANE_WRITE']]) {
   test(`a refresh whose profile request ${name} is not accepted`, async t => {
     const s = await setup(t); await s.prepare(); await s.run('switch', 'beta');
     const refreshed = s.credential('beta-refreshed', s.now + 9_000_000);
     s.latest.set('beta', refreshed); s.store.seed(s.services.lane, refreshed);
     s.fake.profile = profile;
-    await assert.rejects(s.run('switch', 'alpha'), { code: 'UNEXPECTED_LANE_WRITE' });
+    await assert.rejects(s.run('switch', 'alpha'), { code });
     assert.notDeepEqual(s.vaultEntry('beta').claudeAiOauth, s.oauthOf(refreshed));
     s.assertLatestPreserved();
+    // A server that could not be asked leaves nothing to review: the same
+    // switch goes through once the server answers.
+    if (code === 'PROFILE_UNAVAILABLE') {
+      assert.equal(quarantined(s).length, 0);
+      assert.equal((await s.run('status')).status, 'status');
+      s.fake.profile = async () => ({ accountUuid: 'uuid-beta' });
+      assert.equal((await s.run('switch', 'alpha')).status, 'switched');
+      assert.deepEqual(s.vaultEntry('beta').claudeAiOauth, s.oauthOf(refreshed));
+    }
   });
 }
 
@@ -1615,10 +1624,14 @@ test('the outgoing account usage is saved and used while its stored access token
   assert.deepEqual([alpha.usage, alpha.eligible, alpha.observedAt], ['last-known', true, saved.observedAt]);
   assert.equal(alpha.fiveHourUsed, 0);
   assert.equal(result.proposed, 'alpha');
-  // After alpha's weekly window resets the saved reading no longer counts.
-  const afterReset = await s.run('next', undefined, { now: () => s.now + 2 * 86_400_000 + 1 });
-  assert.equal(afterReset.accounts.find(row => row.account === 'alpha').usage, 'access-expired');
-  assert.equal(afterReset.status, 'no-candidate');
+  // After alpha's weekly window resets while it sits in the vault, its weekly
+  // use counts as empty and the window moves on by a week.
+  const resetAt = s.now + 2 * 86_400_000;
+  const afterReset = await s.run('next', undefined, { now: () => resetAt + 1 });
+  const alphaAfter = afterReset.accounts.find(row => row.account === 'alpha');
+  assert.deepEqual([alphaAfter.usage, alphaAfter.eligible, alphaAfter.weeklyUsed, alphaAfter.weeklyResetAt],
+    ['last-known', true, 0, resetAt + 7 * 86_400_000]);
+  assert.equal(afterReset.proposed, 'alpha');
 });
 
 test('a saved reading at the limit is not proposed', async t => {
@@ -1665,4 +1678,193 @@ test('selection.modelFamily adds that family\'s weekly limit to the 97% line', a
   assert.equal(result.modelFamily, 'fable');
   assert.equal(result.accounts.find(row => row.account === 'beta').exclusionReason, 'scoped-weekly-stop');
   assert.equal(result.proposed, 'alpha');
+});
+
+// --- review round 2 ----------------------------------------------------------
+
+const journalAt = async s => JSON.parse(await readFile(join(s.state, 'journal.json'), 'utf8'));
+const withTopOverflow = raw => JSON.stringify({ ...JSON.parse(raw), keychainOverflow: { slot: 1 } });
+
+// 1. Only the checked state lock is removed.
+test('resolve does not remove a state lock another run took after the dead one was read', async t => {
+  const s = await setup(t); await s.prepare();
+  const lockPath = join(s.state, 'seat.lock');
+  await writeFile(lockPath, JSON.stringify({ pid: 99999999, startedAt: 1 }), { mode: 0o600 });
+  const live = JSON.stringify({ pid: process.pid, startedAt: 2, nonce: 'other-run' });
+  let replaced = false;
+  const fs = { ...filesystem, rename: async (from, to) => {
+    if (from === lockPath && !replaced) { replaced = true; await writeFile(lockPath, live, { mode: 0o600 }); }
+    return filesystem.rename(from, to);
+  } };
+  await assert.rejects(s.run('resolve', 'alpha', { fs }), { code: 'LOCKED' });
+  assert.equal(await readFile(lockPath, 'utf8'), live);
+  assert.deepEqual((await readdir(s.state)).filter(name => name.startsWith('seat.lock.')), []);
+});
+
+test('two resolves of the same dead state lock leave one lock holder at a time', async t => {
+  const s = await setup(t); await s.prepare();
+  const lockPath = join(s.state, 'seat.lock');
+  await writeFile(lockPath, JSON.stringify({ pid: 99999999, startedAt: 1 }), { mode: 0o600 });
+  const results = await Promise.allSettled([s.run('resolve', 'alpha'), s.run('resolve', 'alpha')]);
+  assert.equal(results.some(result => result.status === 'fulfilled' && result.value.status === 'resolved'), true);
+  for (const result of results) if (result.status === 'rejected') assert.equal(result.reason.code, 'LOCKED');
+  await assert.rejects(lstat(lockPath), { code: 'ENOENT' });
+  assert.deepEqual((await readdir(s.state)).filter(name => name.startsWith('seat.lock.')), []);
+  assert.equal((await s.run('status')).status, 'status');
+});
+
+// 2. The display file lock must still be ours when the display file is written.
+for (const [name, change, after] of [
+  ['taken over by someone else', async dir => {
+    await filesystem.rmdir(dir); await mkdir(dir);
+    const other = new Date(1_000_000); await filesystem.utimes(dir, other, other);
+  }, 'kept'],
+  ['removed', async dir => { await filesystem.rmdir(dir); }, 'absent'],
+]) {
+  test(`a display file lock ${name} before the display write stops with DISPLAY_LOCK_LOST`, async t => {
+    const s = await setup(t); await s.prepare();
+    const lockDir = join(s.lane, '.claude.json.lock');
+    let done = false;
+    s.store.before = async (operation, service) => {
+      if (!done && operation === 'write' && service === s.services.lane) { done = true; await change(lockDir); }
+    };
+    await assert.rejects(s.run('switch', 'beta'), { code: 'DISPLAY_LOCK_LOST' });
+    assert.deepEqual(JSON.parse(await readFile(join(s.lane, '.claude.json'), 'utf8')).oauthAccount, s.metadata('alpha').oauthAccount);
+    if (after === 'kept') assert.equal((await lstat(lockDir)).mtimeMs, 1_000_000);
+    else await assert.rejects(lstat(lockDir), { code: 'ENOENT' });
+    assert.equal((await journalAt(s)).stage, 'write-metadata');
+    // The stop is recoverable: the lane holds beta.
+    if (after === 'kept') await filesystem.rmdir(lockDir);
+    s.store.before = null;
+    assert.equal((await s.run('resolve', 'beta')).status, 'resolved');
+    assert.deepEqual(JSON.parse(await readFile(join(s.lane, '.claude.json'), 'utf8')).oauthAccount, s.metadata('beta').oauthAccount);
+  });
+}
+
+test('a failed display file lock refresh stops before the display write and removes only its own lock', async t => {
+  const s = await setup(t); await s.prepare();
+  const lockDir = join(s.lane, '.claude.json.lock');
+  let broken = false;
+  const fs = { ...filesystem, utimes: async (...args) => {
+    if (broken) throw Object.assign(new Error('refresh failed'), { code: 'EIO' });
+    return filesystem.utimes(...args);
+  } };
+  s.store.before = async (operation, service) => { if (operation === 'write' && service === s.services.lane) broken = true; };
+  await assert.rejects(s.run('switch', 'beta', { fs }), { code: 'DISPLAY_LOCK_LOST' });
+  assert.deepEqual(JSON.parse(await readFile(join(s.lane, '.claude.json'), 'utf8')).oauthAccount, s.metadata('alpha').oauthAccount);
+  await assert.rejects(lstat(lockDir), { code: 'ENOENT' });
+});
+
+// 3. A display file lock left by this tool's stopped run.
+async function leftDisplayLock(t, { pid = 99999999, recorded = true, ageMs = 60_000 } = {}) {
+  const s = await setup(t); await s.prepare();
+  s.store.before = async () => {
+    const record = await journalAt(s);
+    if (!record.complete && record.stage === 'verify-lane') throw new Error('stop');
+  };
+  await assert.rejects(s.run('switch', 'beta'));
+  s.store.before = null;
+  const lockDir = join(s.lane, '.claude.json.lock');
+  // As if the process had died while holding the lock.
+  await mkdir(lockDir);
+  const at = new Date(s.clock() - ageMs); await filesystem.utimes(lockDir, at, at);
+  const record = await journalAt(s);
+  assert.equal(record.displayLock, true);
+  await writeFile(join(s.state, 'journal.json'), JSON.stringify({ ...record, pid, displayLock: recorded }), { mode: 0o600 });
+  return { s, lockDir };
+}
+
+test('resolve removes a stale display file lock its own dead run recorded, and status reports it', async t => {
+  const { s, lockDir } = await leftDisplayLock(t);
+  const diagnosis = await s.run('status');
+  assert.equal(diagnosis.status, 'blocked');
+  assert.deepEqual([diagnosis.journal.displayLockHeld, diagnosis.journal.alive], [true, false]);
+  assert.equal(diagnosis.displayLock.stale, true);
+  assert.equal(diagnosis.displayLock.ageMs >= 60_000, true);
+  const result = await s.run('resolve', 'beta');
+  assert.deepEqual([result.status, result.displayReplaced], ['resolved', true]);
+  await assert.rejects(lstat(lockDir), { code: 'ENOENT' });
+  assert.equal((await s.run('status')).displayLock, null);
+});
+
+for (const [name, options] of [['a fresh lock', { ageMs: 1000 }], ['a lock whose run is alive', { pid: process.pid }],
+  ['a lock the journal does not record', { recorded: false }]]) {
+  test(`resolve leaves ${name} alone and waits for it`, async t => {
+    const { s, lockDir } = await leftDisplayLock(t, options);
+    await assert.rejects(s.run('resolve', 'beta'), { code: 'DISPLAY_LOCK_BUSY' });
+    assert.equal((await lstat(lockDir)).isDirectory(), true);
+  });
+}
+
+// 4. Overflow markers at the top of the lane item stop every path.
+test('a top-level overflow marker in the lane is refused before anything is written', async t => {
+  const s = await setup(t); await s.prepare();
+  s.store.seed(s.services.lane, withTopOverflow(s.values.alpha));
+  s.store.calls.length = 0;
+  await assert.rejects(s.run('switch', 'beta'), { code: 'OVERFLOW_UNSUPPORTED' });
+  assert.equal(s.store.calls.some(call => call.operation === 'write'), false);
+  await assert.rejects(s.run('resolve', 'alpha'), { code: 'OVERFLOW_UNSUPPORTED' });
+  const t2 = await setup(t); await t2.run('import', 'alpha');
+  t2.store.seed(t2.services.lane, withTopOverflow(t2.values.alpha));
+  await assert.rejects(t2.run('import', 'beta'), { code: 'OVERFLOW_UNSUPPORTED' });
+});
+
+for (const stage of ['compare-lane', 'write-lane']) {
+  test(`a top-level overflow marker that appears at ${stage} stops before the lane write`, async t => {
+    const s = await setup(t); await s.prepare();
+    let done = false;
+    s.store.before = async (operation, service) => {
+      if (done || service !== s.services.lane) return;
+      const record = await journalAt(s);
+      if (!record.complete && record.stage === stage) { done = true; s.store.seed(s.services.lane, withTopOverflow(s.values.alpha)); }
+    };
+    await assert.rejects(s.run('switch', 'beta'), { code: 'OVERFLOW_UNSUPPORTED' });
+    assert.equal(JSON.parse(s.laneValue()).claudeAiOauth.accessToken, s.oauthOf(s.values.alpha).accessToken);
+  });
+}
+
+test('a top-level overflow marker during the watch or at the final check is quarantined', async t => {
+  for (const when of ['watch', 'final']) {
+    const s = await setup(t); await s.prepare();
+    let done = false;
+    const mark = () => { done = true; s.store.seed(s.services.lane, withTopOverflow(s.laneValue())); };
+    const sleep = async () => { if (when === 'watch' && !done) mark(); };
+    s.store.before = async (operation, service) => {
+      if (when !== 'final' || done || service !== s.services.lane) return;
+      const record = await journalAt(s);
+      if (!record.complete && record.stage === 'commit-ledger') mark();
+    };
+    await assert.rejects(s.run('switch', 'beta', { sleep }), { code: 'OVERFLOW_UNSUPPORTED' });
+    assert.equal((await s.ledger()).reviewRequired, true);
+    assert.equal(quarantined(s).length > 0, true);
+  }
+});
+
+// 5. Saved usage belongs to accounts in the vault only.
+test('an account entering the lane loses its saved usage, and one leaving without a reading has none', async t => {
+  const s = await setup(t); await s.prepare();
+  s.usage.set('alpha', usageAt(0.4, s.now + 2 * 86_400_000));
+  await s.run('switch', 'beta');
+  assert.equal((await s.ledger()).usage.alpha.quota.unified7d, 0.4);
+  s.usage.clear();
+  await s.run('switch', 'alpha');
+  assert.deepEqual((await s.ledger()).usage, {});
+});
+
+test('the lane account is never judged by a saved reading', async t => {
+  const s = await setup(t); await s.prepare(); await s.run('switch', 'beta');
+  const ledger = await s.ledger();
+  ledger.usage = { beta: { observedAt: s.now, quota: { unified7d: 0.1, unified7dReset: s.now + 86_400_000, unified5h: null, unified5hReset: null, weeklyScoped: [] } } };
+  await writeFile(s.ledgerPath, JSON.stringify(ledger), { mode: 0o600 });
+  s.usage.clear();
+  const result = await s.run('next');
+  assert.equal(result.accounts.find(row => row.account === 'beta').usage, 'unavailable');
+});
+
+// 7. A server that cannot be asked is a plain refusal before any write.
+test('resolve refuses with PROFILE_UNAVAILABLE when the server cannot be asked', async t => {
+  const s = await setup(t); await s.prepare();
+  s.fake.profile = async () => { throw Object.assign(new Error('429'), { status: 429 }); };
+  await assert.rejects(s.run('resolve', 'alpha'), { code: 'PROFILE_UNAVAILABLE' });
+  assert.equal((await s.run('status')).status, 'status');
 });

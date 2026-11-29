@@ -11,7 +11,7 @@ const CODES = new Set(['DISABLED', 'CONFIG_REQUIRED', 'INVALID_CONFIG', 'UNSAFE_
   'INITIAL_MISMATCH', 'MISSING_ITEM', 'VAULT_OCCUPIED', 'EXPIRY_UNSAFE', 'LANE_CONFLICT',
   'LANE_CHANGED', 'METADATA_CONFLICT', 'VERIFY_FAILED', 'UNEXPECTED_LANE_WRITE', 'TEST_CONTEXT',
   'KEYCHAIN_FAILED', 'OVERFLOW_UNSUPPORTED', 'PROXY_ENV_ACTIVE', 'DISPLAY_LOCK_BUSY', 'LANE_SYNC_REQUIRED',
-  'IDENTITY_MISMATCH', 'INTERRUPTED', 'OPERATION_FAILED']);
+  'IDENTITY_MISMATCH', 'INTERRUPTED', 'DISPLAY_LOCK_LOST', 'PROFILE_UNAVAILABLE', 'OPERATION_FAILED']);
 
 export class SeatSwapError extends Error {
   constructor(code) {
@@ -181,6 +181,27 @@ export function createFileAccess(env, { fs = defaultFs, home, lane = null } = {}
     unlink: async path => {
       check(path); await directory(dirname(path));
       return fs.unlink(path);
+    },
+    // Renaming and hard-linking stay inside one checked directory (the state
+    // directory's lock file is set aside and restored this way).
+    rename: async (from, to) => {
+      check(from); check(to); await directory(dirname(from)); await directory(dirname(to));
+      return fs.rename(from, to);
+    },
+    link: async (from, to) => {
+      check(from); check(to); await directory(dirname(from)); await directory(dirname(to));
+      return fs.link(from, to);
+    },
+    // A lock directory's modification time, or null when it does not exist.
+    lockInfo: async path => {
+      check(path); await directory(dirname(path));
+      let stat;
+      try { stat = await fs.lstat(path); } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) fail('UNSAFE_PATH');
+      return { mtimeMs: stat.mtimeMs };
     },
     // Lock directories (the display file's `.lock`): create without recursion,
     // refresh the modification time while held, remove when released.

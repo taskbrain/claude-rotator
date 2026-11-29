@@ -6,7 +6,8 @@ import { AccountUrgency, URGENCY_THRESHOLD } from './account-urgency.js';
 import { fetchProfile as defaultFetchProfile, fetchUsage as defaultFetchUsage } from './oauth.js';
 import { applyUsagePayload, emptyQuota, scopeMatchesModelFamily } from './quota.js';
 import { detectProxyEnv, loadSeatConfig, QUARANTINE_PATTERN, QUARANTINE_PREFIX } from './seat-swap-config.js';
-import { asciiJson, fail, json, METADATA_MAX_BYTES, object, safeError } from './seat-swap-safety.js';
+import { join } from 'node:path';
+import { asciiJson, fail, json, METADATA_MAX_BYTES, object, safeError, TEMPORARY_PREFIX } from './seat-swap-safety.js';
 import { inTestContext, MacOSStore, MemoryStore } from './seat-swap-store.js';
 
 // The official client refreshes its own lane credential at about its expiry.
@@ -25,6 +26,11 @@ const LOG_MAX_LINES = 2000;
 const DISPLAY_LOCK_REFRESH_MS = 1000;
 const DISPLAY_LOCK_WAIT_MS = 100;
 const DISPLAY_LOCK_ATTEMPTS = 50;
+// A display file lock left by this tool's own stopped run is removed by
+// `resolve` only once it has not been refreshed for this long (the official
+// client treats a lock as stale after the same time).
+const DISPLAY_LOCK_STALE_MS = 10_000;
+const WEEK_MS = 7 * 24 * 3_600_000;
 // Attribute reads during the watch are retried this many times on a Keychain
 // failure before the switch stops.
 const WATCH_READ_ATTEMPTS = 3;
@@ -69,14 +75,17 @@ function expiry(oauth, now, margin, { allowExpiredAccess = false } = {}) {
 // A credential that carries an overflow marker is split across more than one
 // item. Only the single main item is moved, so it refuses instead of moving
 // half of it.
+function overflowed({ parsed, oauth }) {
+  return parsed.keychainOverflow != null || oauth.keychainOverflow != null;
+}
+
 function refuseOverflow(raw) {
-  const { parsed, oauth } = credential(raw);
-  if (parsed.keychainOverflow != null || oauth.keychainOverflow != null) fail('OVERFLOW_UNSUPPORTED');
+  if (overflowed(credential(raw))) fail('OVERFLOW_UNSUPPORTED');
 }
 
 // A later generation of the same stored account: a different access token
 // that expires later, the fields a refresh does not change, and no token that
-// is stored for another account. The server is asked separately (`ownedBy`).
+// is stored for another account. The server is asked separately (`ownership`).
 function acceptableRefresh(next, baseline, others) {
   try {
     if (next.keychainOverflow != null) return false;
@@ -102,19 +111,24 @@ export function sameIdentity(left, right) {
   return !(typeof left.displayName === 'string' && typeof right.displayName === 'string') || left.displayName === right.displayName;
 }
 
-// Whose account a token belongs to, asked of the server with the token itself.
-// The account UUID decides when both sides have one; otherwise the e-mail.
-// A failed or empty answer is not a match. Nothing of the answer is kept.
-async function ownedBy(oauth, account, fetchProfile) {
-  try {
-    const profile = await fetchProfile(tokens(oauth).accessToken);
-    if (!object(profile) || !object(account)) return false;
-    if (typeof profile.accountUuid === 'string' && profile.accountUuid && typeof account.accountUuid === 'string') {
-      return profile.accountUuid === account.accountUuid;
-    }
-    return typeof profile.email === 'string' && profile.email !== '' && typeof account.emailAddress === 'string'
-      && profile.email.toLowerCase() === account.emailAddress.toLowerCase();
-  } catch { return false; }
+// Whose account a token belongs to, asked of the server with the token itself:
+// 'match', 'mismatch' (the server named another account) or 'unavailable'
+// (no answer, or an answer without an identity). The account UUID decides when
+// both sides have one; otherwise the e-mail. Nothing of the answer is kept.
+async function ownership(oauth, account, fetchProfile) {
+  let profile;
+  try { profile = await fetchProfile(tokens(oauth).accessToken); } catch (error) {
+    if (safeError(error).code === 'TEST_CONTEXT') throw error;
+    return 'unavailable';
+  }
+  if (!object(profile) || !object(account)) return 'unavailable';
+  if (typeof profile.accountUuid === 'string' && profile.accountUuid && typeof account.accountUuid === 'string') {
+    return profile.accountUuid === account.accountUuid ? 'match' : 'mismatch';
+  }
+  if (typeof profile.email === 'string' && profile.email !== '' && typeof account.emailAddress === 'string') {
+    return profile.email.toLowerCase() === account.emailAddress.toLowerCase() ? 'match' : 'mismatch';
+  }
+  return 'unavailable';
 }
 
 function later(left, right) {
@@ -240,9 +254,32 @@ async function readLock(config) {
   if (raw === null) return null;
   try {
     const entry = JSON.parse(raw);
-    if (object(entry) && Number.isSafeInteger(entry.pid)) return { pid: entry.pid, alive: processAlive(entry.pid) };
+    if (object(entry) && Number.isSafeInteger(entry.pid)) return { pid: entry.pid, alive: processAlive(entry.pid), raw };
   } catch {}
-  return { pid: null, alive: null };
+  return { pid: null, alive: null, raw };
+}
+
+const publicLock = held => (held ? { pid: held.pid, alive: held.alive } : null);
+
+/**
+ * Removes the state lock only when its process is gone, and only the lock
+ * that was checked: it is renamed aside first and removed only when the
+ * renamed file still holds what was read. Anything else (another run took the
+ * lock in between) is put back and refused.
+ */
+async function removeDeadLock(config) {
+  const { link, readText, rename, unlink } = config.files;
+  const held = await readLock(config);
+  if (held === null) return;
+  if (held.alive !== false) fail('LOCKED');
+  const aside = `${config.lockPath}.stale-${randomUUID()}`;
+  try { await rename(config.lockPath, aside); } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw error;
+  }
+  if (await readText(aside, { optional: true }) === held.raw) { await unlink(aside); return; }
+  try { await link(aside, config.lockPath); await unlink(aside); } catch {}
+  fail('LOCKED');
 }
 
 async function lock(config, now) {
@@ -265,16 +302,24 @@ async function lock(config, now) {
   };
 }
 
+const displayLockPath = config => `${config.lane.metadataPath}.lock`;
+
 /**
  * The display file lock the official client uses (a `.lock` directory beside
  * `.claude.json`, kept fresh by its holder). It is taken before the lane
  * credential is written and released after the display file is replaced, so a
  * failure to take it happens before anything is written. A lock held by
  * someone else, fresh or stale, is waited for and never taken over.
+ *
+ * The holder remembers the modification time it last set. `confirm` (called
+ * right before each display file rename) and `release` check that the lock is
+ * still there with that time; a failed refresh, a missing lock or another
+ * time means the lock is no longer ours: DISPLAY_LOCK_LOST, and the display
+ * file is not written. A directory with another time is never removed.
  */
 async function displayLock(config, { sleep, now }) {
-  const path = `${config.lane.metadataPath}.lock`;
-  const { mkdir, rmdir, touch } = config.files;
+  const path = displayLockPath(config);
+  const { lockInfo, mkdir, rmdir, touch } = config.files;
   for (let attempt = 1; ; attempt++) {
     try { await mkdir(path); break; } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
@@ -282,15 +327,81 @@ async function displayLock(config, { sleep, now }) {
       await sleep(DISPLAY_LOCK_WAIT_MS);
     }
   }
-  const timer = setInterval(() => { touch(path, new Date(now())).catch(() => {}); }, DISPLAY_LOCK_REFRESH_MS);
-  timer.unref?.();
+  let mtime = null;
+  let lost = false;
   let held = true;
-  return async () => {
-    if (!held) return;
-    held = false;
-    clearInterval(timer);
-    await rmdir(path).catch(error => { if (error?.code !== 'ENOENT') throw error; });
+  const refresh = async () => {
+    await touch(path, new Date(now()));
+    const info = await lockInfo(path);
+    if (!info) fail('DISPLAY_LOCK_LOST');
+    mtime = info.mtimeMs;
   };
+  const mine = async () => {
+    const info = await lockInfo(path);
+    return info !== null && info.mtimeMs === mtime;
+  };
+  try { await refresh(); } catch {
+    held = false;
+    await rmdir(path).catch(() => {});
+    fail('DISPLAY_LOCK_LOST');
+  }
+  let beat = Promise.resolve();
+  const timer = setInterval(() => {
+    beat = beat.then(async () => {
+      if (!held || lost) return;
+      try { if (await mine()) await refresh(); else lost = true; } catch { lost = true; }
+    });
+  }, DISPLAY_LOCK_REFRESH_MS);
+  timer.unref?.();
+  return {
+    async confirm() {
+      await beat;
+      try {
+        if (lost || !await mine()) lost = true;
+        else await refresh();
+      } catch { lost = true; }
+      if (lost) fail('DISPLAY_LOCK_LOST');
+    },
+    async release({ quiet = false } = {}) {
+      if (!held) return;
+      held = false;
+      clearInterval(timer);
+      await beat;
+      // A lock that still carries our time is ours to remove even after a
+      // failed refresh; anything else is left alone.
+      let ours = false;
+      try { ours = await mine(); } catch {}
+      if (ours) {
+        await rmdir(path).catch(error => { if (error?.code !== 'ENOENT') throw error; });
+        return;
+      }
+      if (!quiet) fail('DISPLAY_LOCK_LOST');
+    },
+  };
+}
+
+/**
+ * `resolve` may remove a display file lock this tool left behind: the
+ * unfinished journal says this tool held it, the process that wrote the
+ * journal is gone, and the lock has not been refreshed for longer than the
+ * stale time. The lock is renamed aside and removed only if it is still the
+ * one that was checked; otherwise it is put back and resolve waits for it.
+ */
+async function removeOwnDisplayLock(config, entry, now) {
+  if (!entry || entry.complete !== false || entry.displayLock !== true || !Number.isSafeInteger(entry.pid)
+    || processAlive(entry.pid)) return;
+  const { lockInfo, rename, rmdir } = config.files;
+  const path = displayLockPath(config);
+  const info = await lockInfo(path);
+  if (!info || now() - info.mtimeMs <= DISPLAY_LOCK_STALE_MS) return;
+  const aside = join(config.lane.dir, `${TEMPORARY_PREFIX}${randomUUID()}.tmp`);
+  try { await rename(path, aside); } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw error;
+  }
+  const moved = await lockInfo(aside);
+  if (moved && moved.mtimeMs === info.mtimeMs) { await rmdir(aside); return; }
+  if (await lockInfo(path) === null) await rename(aside, path).catch(() => {});
 }
 
 function planFor(command, auto) {
@@ -309,13 +420,18 @@ const network = (injected, fallback) => {
   };
 };
 
-// A row for an account judged by its saved usage. The saved reading stands
-// until the weekly window it was taken in resets: no one uses an account
-// while it sits in the vault. A five-hour window that has reset counts as
-// empty.
+// A row for an account judged by its saved usage. No one uses an account
+// while it sits in the vault, so the saved reading stands until its windows
+// reset, and a window that has reset since counts as empty: a weekly window
+// moves on by whole weeks, a five-hour window simply reads 0.
 function lastKnownRow(id, saved, now, { modelFamily, fiveHourWindow }) {
-  const quota = saved?.quota;
-  if (!quota || !Number.isFinite(quota.unified7d) || !Number.isFinite(quota.unified7dReset) || quota.unified7dReset <= now) return null;
+  const source = saved?.quota;
+  if (!source || !Number.isFinite(source.unified7d) || !Number.isFinite(source.unified7dReset)) return null;
+  const quota = { ...source };
+  if (quota.unified7dReset <= now) {
+    quota.unified7d = 0;
+    quota.unified7dReset += (Math.floor((now - quota.unified7dReset) / WEEK_MS) + 1) * WEEK_MS;
+  }
   const fiveHour = Number.isFinite(quota.unified5h) && Number.isFinite(quota.unified5hReset) && quota.unified5hReset > now ? quota.unified5h : 0;
   const scoped = quota.weeklyScoped.filter(limit => Number.isFinite(limit.utilization) && Number.isFinite(limit.resetAt)
     && limit.resetAt > now && scopeMatchesModelFamily(limit, modelFamily, true));
@@ -369,7 +485,8 @@ async function propose({ config, ledger, store, now, fetchUsage }) {
         usage[id] = 'unavailable';
       }
     } else usage[id] = oauth ? 'access-expired' : 'unavailable';
-    const saved = lastKnownRow(id, ledger.usage?.[id], now(), { modelFamily, fiveHourWindow });
+    // The lane account is in use, so a saved reading never speaks for it.
+    const saved = id === ledger.laneAccount ? null : lastKnownRow(id, ledger.usage?.[id], now(), { modelFamily, fiveHourWindow });
     if (saved) { usage[id] = 'last-known'; rows.push(saved); }
     else rows.push(urgency.metrics(id, false, modelFamily, []));
   }
@@ -419,7 +536,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       return store;
     };
 
-    if (command === 'status') return await status({ config, openStore, proxyEnv });
+    if (command === 'status') return await status({ config, openStore, proxyEnv, now });
 
     if (command === 'resolve') {
       // Resolve is for a stopped state: it reads the ledger structure but not
@@ -455,14 +572,8 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       label = proposal.proposed;
     }
 
-    if (command === 'resolve') {
-      const held = await readLock(config);
-      if (held !== null) {
-        // Only a lock whose process is gone is removed, and only here.
-        if (held.alive !== false) fail('LOCKED');
-        await config.files.unlink(config.lockPath);
-      }
-    }
+    // Only a lock whose process is gone is removed, and only by resolve.
+    if (command === 'resolve') await removeDeadLock(config);
     const release = await lock(config, now);
     // An interrupt stops the operation at the next stage boundary or watch
     // interval: the lock is released and the journal is left unfinished.
@@ -470,7 +581,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
     const onSignal = () => { interrupted = true; };
     signals.on?.('SIGINT', onSignal); signals.on?.('SIGTERM', onSignal);
     const stopIfInterrupted = () => { if (interrupted) fail('INTERRUPTED'); };
-    let releaseDisplay = null;
+    let displayHold = null;
     try {
       if (command !== 'resolve') await pending(config);
       ledger = await readLedger(config);
@@ -478,8 +589,10 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       const operationId = randomUUID();
       const journal = async (stage, complete = false) => {
         if (!complete) stopIfInterrupted();
+        // `pid` and `displayLock` let resolve recognise a display file lock
+        // this run left behind.
         await atomicWrite(config.journalPath, JSON.stringify({ operationId, command, label,
-          laneService: config.lane.service, stage, complete, at: now() }));
+          laneService: config.lane.service, stage, complete, at: now(), pid: process.pid, displayLock: displayHold !== null }));
       };
       const log = async event => {
         const previous = await readText(config.logPath, { optional: true, privateFile: true }) || '';
@@ -536,22 +649,26 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       if (command === 'resolve') {
         // A person has looked at the stopped state and says which account the
         // lane holds. The server must agree before anything is written.
+        await removeOwnDisplayLock(config, await readJournal(config), now);
         const lane = await stableRead(store, config.lane.service);
         refuseOverflow(lane.value);
         const laneOauth = credential(lane.value).oauth;
         expiry(laneOauth, now(), 0);
         const stored = vault((await stableRead(store, account.vaultService)).value);
-        if (!await ownedBy(laneOauth, stored.oauthAccount, profileRequest)) fail('IDENTITY_MISMATCH');
+        const owner = await ownership(laneOauth, stored.oauthAccount, profileRequest);
+        if (owner === 'unavailable') fail('PROFILE_UNAVAILABLE');
+        if (owner !== 'match') fail('IDENTITY_MISMATCH');
         const metadata = display(await readMetadata(config.lane.metadataPath));
         const displayMatches = sameIdentity(metadata.oauthAccount, stored.oauthAccount);
-        if (!displayMatches) releaseDisplay = await displayLock(config, { sleep, now });
+        if (!displayMatches) displayHold = await displayLock(config, { sleep, now });
         await journal('resolve');
         await writeVault(label, vaultPayload(laneOauth, displayMatches ? metadata.oauthAccount : stored.oauthAccount));
         if (!displayMatches) {
           const currentRaw = await readMetadata(config.lane.metadataPath);
           const replacement = JSON.stringify({ ...display(currentRaw), oauthAccount: stored.oauthAccount }, null, 2) + '\n';
+          await displayHold.confirm();
           await atomicWrite(config.lane.metadataPath, replacement, { expected: currentRaw, maxBytes: METADATA_MAX_BYTES });
-          await releaseDisplay(); releaseDisplay = null;
+          await displayHold.release(); displayHold = null;
         }
         const previousOwner = ledger.laneAccount;
         for (const [id, entry] of Object.entries(ledger.accounts)) {
@@ -560,6 +677,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
           if (id === label || id === previousOwner) entry.generation++;
         }
         ledger.laneAccount = label; ledger.updatedAt = lane.updatedAt; ledger.reviewRequired = false;
+        delete ledger.usage[label];
         await saveLedger(); await log('resolved'); await finish();
         return { status: 'resolved', label, displayReplaced: !displayMatches };
       }
@@ -574,6 +692,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
           // vault. A refresh since then is brought in with `resolve` (or the
           // next switch); it is not a reason to quarantine.
           const lane = tryCredential((await stableRead(store, config.lane.service)).value);
+          if (lane && overflowed(lane)) fail('OVERFLOW_UNSUPPORTED');
           const owner = vault((await stableRead(store, config.accounts[ledger.laneAccount].vaultService)).value);
           if (!lane || !isDeepStrictEqual(lane.oauth, owner.claudeAiOauth)) fail('LANE_SYNC_REQUIRED');
         }
@@ -617,17 +736,26 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       const outgoingSnapshot = vault((await stableRead(store, outgoing.vaultService)).value);
       const laneCredential = lane.changed ? null : tryCredential(lane.value);
       if (!laneCredential) await quarantine('UNEXPECTED_LANE_WRITE', Object.keys(ledger.accounts), lane);
+      // Nothing has been written yet: an overflow marker anywhere in the lane
+      // item is refused before any other judgement.
+      if (overflowed(laneCredential)) fail('OVERFLOW_UNSUPPORTED');
       const laneOauth = laneCredential.oauth;
       // A lane that still holds the outgoing account's `claudeAiOauth` is as
       // expected, whatever else in the item changed. A different value is
       // accepted only with acceptRefresh, as a later generation of the
-      // outgoing account that the server confirms is that account's.
+      // outgoing account that the server confirms is that account's. A server
+      // that cannot be asked right now is a refusal, not a quarantine: nothing
+      // has been written and the switch can simply be retried. Only a server
+      // that names another account quarantines.
       let refreshed = false;
       if (!isDeepStrictEqual(laneOauth, outgoingSnapshot.claudeAiOauth)) {
-        refreshed = config.acceptRefresh && later(lane.updatedAt, ledger.updatedAt)
-          && acceptableRefresh(laneOauth, outgoingSnapshot.claudeAiOauth, await otherOauths(outgoingLabel))
-          && await ownedBy(laneOauth, outgoingSnapshot.oauthAccount, profileRequest);
-        if (!refreshed) await quarantine('UNEXPECTED_LANE_WRITE', Object.keys(ledger.accounts), lane);
+        const candidate = config.acceptRefresh && later(lane.updatedAt, ledger.updatedAt)
+          && acceptableRefresh(laneOauth, outgoingSnapshot.claudeAiOauth, await otherOauths(outgoingLabel));
+        if (!candidate) await quarantine('UNEXPECTED_LANE_WRITE', Object.keys(ledger.accounts), lane);
+        const owner = await ownership(laneOauth, outgoingSnapshot.oauthAccount, profileRequest);
+        if (owner === 'unavailable') fail('PROFILE_UNAVAILABLE');
+        if (owner !== 'match') await quarantine('UNEXPECTED_LANE_WRITE', Object.keys(ledger.accounts), lane);
+        refreshed = true;
       }
       const incoming = await stableRead(store, account.vaultService);
       const saved = vault(incoming.value);
@@ -639,7 +767,6 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       const outgoingDisplay = current => (config.acceptRefresh ? sameIdentity(current.oauthAccount, outgoingSnapshot.oauthAccount)
         : isDeepStrictEqual(current.oauthAccount, outgoingSnapshot.oauthAccount));
       if (!outgoingDisplay(metadata)) fail('METADATA_CONFLICT');
-      refuseOverflow(lane.value);
       if (saved.claudeAiOauth.keychainOverflow != null) fail('OVERFLOW_UNSUPPORTED');
       const incomingOptions = { allowExpiredAccess: config.acceptRefresh };
       const laneGuardMs = config.acceptRefresh ? Math.max(timing.marginMs, OUTGOING_REFRESH_GUARD_MS) : timing.marginMs;
@@ -653,12 +780,13 @@ export async function runSeatOperation({ configPath, env = process.env, command,
           outgoingUsage = { observedAt: now(), quota: savedQuota(quota) };
         } catch {}
       }
-      releaseDisplay = await displayLock(config, { sleep, now });
+      displayHold = await displayLock(config, { sleep, now });
       await journal('backup-outgoing');
       if (refreshed) await log('refresh-accepted');
       await writeVault(outgoingLabel, vaultPayload(laneOauth, metadata.oauthAccount));
       await journal('compare-lane');
       const compared = tryCredential((await stableRead(store, config.lane.service)).value);
+      if (compared && overflowed(compared)) fail('OVERFLOW_UNSUPPORTED');
       if (!compared || !isDeepStrictEqual(compared.oauth, laneOauth)) fail('LANE_CONFLICT');
       if (!outgoingDisplay(display(await readMetadata(metadataPath)))) fail('METADATA_CONFLICT');
       const incomingAfter = await stableRead(store, account.vaultService);
@@ -672,6 +800,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       expiry(laneOauth, now(), laneGuardMs); expiry(saved.claudeAiOauth, now(), timing.marginMs, incomingOptions);
       // Best effort: the official client does not share the store's last gap.
       const finalCompare = await stableRead(store, config.lane.service);
+      if (overflowed(credential(finalCompare.value))) fail('OVERFLOW_UNSUPPORTED');
       if (!isDeepStrictEqual(credential(finalCompare.value).oauth, laneOauth)) fail('LANE_CONFLICT');
       const laneValue = laneWith(finalCompare.value, saved.claudeAiOauth);
       const receipt = await store.write(config.lane.service, laneValue, { expectedUpdatedAt: finalCompare.updatedAt });
@@ -694,6 +823,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
         if (attempt > 1 && !sameIdentity(current.oauthAccount, outgoingSnapshot.oauthAccount)) fail('METADATA_CONFLICT');
         current.oauthAccount = saved.oauthAccount;
         replacement = JSON.stringify(current, null, 2) + '\n';
+        await displayHold.confirm();
         try {
           await atomicWrite(metadataPath, replacement, { expected: currentRaw, maxBytes: METADATA_MAX_BYTES });
           break;
@@ -703,7 +833,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       }
       if (config.acceptRefresh ? !sameIdentity(display(await readMetadata(metadataPath)).oauthAccount, saved.oauthAccount)
         : await readMetadata(metadataPath) !== replacement) fail('METADATA_CONFLICT');
-      await releaseDisplay(); releaseDisplay = null;
+      await displayHold.release(); displayHold = null;
       await log('display-transition-finished');
       await journal('watch-lane');
       // With acceptRefresh the incoming value may move forward once during the
@@ -729,6 +859,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
         if (observed.exists && observed.updatedAt === current.updatedAt) continue;
         const detected = await stableRead(store, config.lane.service, true);
         const detectedCredential = detected.changed ? null : tryCredential(detected.value);
+        if (detectedCredential && overflowed(detectedCredential)) await quarantine('OVERFLOW_UNSUPPORTED', [outgoingLabel, label], detected);
         // A rewrite that left `claudeAiOauth` alone is not a lane write.
         if (detectedCredential && isDeepStrictEqual(detectedCredential.oauth, current.oauth)) {
           current = { ...current, updatedAt: detected.updatedAt };
@@ -736,7 +867,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
         }
         if (!(incomingNeedsRefresh && !refreshedInWatch && detectedCredential
           && acceptableRefresh(detectedCredential.oauth, current.oauth, await otherOauths(label))
-          && await ownedBy(detectedCredential.oauth, saved.oauthAccount, profileRequest))) {
+          && await ownership(detectedCredential.oauth, saved.oauthAccount, profileRequest) === 'match')) {
           await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], detected);
         }
         // The display identity must still be the incoming account's before
@@ -751,6 +882,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       await journal('commit-ledger');
       const final = await stableRead(store, config.lane.service, true);
       const finalCredential = final.changed ? null : tryCredential(final.value);
+      if (finalCredential && overflowed(finalCredential)) await quarantine('OVERFLOW_UNSUPPORTED', [outgoingLabel, label], final);
       if (!finalCredential || !isDeepStrictEqual(finalCredential.oauth, current.oauth)) await quarantine('UNEXPECTED_LANE_WRITE', [outgoingLabel, label], final);
       if (config.acceptRefresh) {
         const displayFinal = display(await readMetadata(metadataPath)).oauthAccount;
@@ -761,12 +893,17 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       ledger.accounts[outgoingLabel].generation++;
       ledger.accounts[label].owner = 'lane'; ledger.accounts[label].generation++;
       ledger.laneAccount = label; ledger.updatedAt = final.updatedAt;
+      // A saved reading belongs to an account in the vault only: the one that
+      // enters the lane loses it, and the one that leaves keeps a reading only
+      // if one was taken now.
+      delete ledger.usage[label];
       if (outgoingUsage) ledger.usage[outgoingLabel] = outgoingUsage;
+      else delete ledger.usage[outgoingLabel];
       await saveLedger(); await finish();
       return { status: 'switched', label, verified: true, observed: true, ...(proposal ? { from: proposal.current, auto: true } : {}) };
     } finally {
       signals.off?.('SIGINT', onSignal); signals.off?.('SIGTERM', onSignal);
-      try { if (releaseDisplay) await releaseDisplay(); } finally { await release(); }
+      try { if (displayHold) await displayHold.release({ quiet: true }); } finally { await release(); }
     }
   } catch (error) { throw safeError(error); }
 }
@@ -777,7 +914,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
  * described instead of refused: the stage, the account the ledger places in
  * the lane, item modification times and whether the lock's process is alive.
  */
-async function status({ config, openStore, proxyEnv }) {
+async function status({ config, openStore, proxyEnv, now }) {
   const { fileInfo } = config.files;
   const reasons = [];
   let journal = null;
@@ -788,9 +925,18 @@ async function status({ config, openStore, proxyEnv }) {
       journal = { stage: STAGES.includes(entry.stage) ? entry.stage : 'unknown',
         command: COMMANDS.includes(entry.command) ? entry.command : 'unknown',
         account: typeof entry.label === 'string' && Object.hasOwn(config.accounts, entry.label) ? entry.label : null,
-        at: Number.isSafeInteger(entry.at) ? entry.at : null };
+        at: Number.isSafeInteger(entry.at) ? entry.at : null,
+        pid: Number.isSafeInteger(entry.pid) ? entry.pid : null,
+        alive: Number.isSafeInteger(entry.pid) ? processAlive(entry.pid) : null,
+        displayLockHeld: entry.displayLock === true };
     }
   } catch { reasons.push('unreadable-journal'); }
+  // The display file lock is the official client's too; it is only reported.
+  let displayLockState = null;
+  try {
+    const info = await config.files.lockInfo(displayLockPath(config));
+    if (info) displayLockState = { ageMs: Math.max(0, now() - info.mtimeMs), stale: now() - info.mtimeMs > DISPLAY_LOCK_STALE_MS };
+  } catch { displayLockState = { ageMs: null, stale: null }; }
   let ledger = null;
   try { ledger = await readLedger(config); } catch { reasons.push('unreadable-ledger'); }
   if (ledger?.reviewRequired || Object.values(ledger?.accounts || {}).some(entry => entry.needsReview)) reasons.push('review-required');
@@ -807,7 +953,7 @@ async function status({ config, openStore, proxyEnv }) {
   const laneTimestampMismatch = ledger !== null && (!items[0].exists || items[0].updatedAt !== ledger.updatedAt);
   const base = { authMode: config.authMode, lane: { service: config.lane.service, official: true }, items, laneTimestampMismatch, proxyEnv };
   if (reasons.length > 0) {
-    return { status: 'blocked', reasons, journal, lock: held,
+    return { status: 'blocked', reasons, journal, lock: publicLock(held), displayLock: displayLockState,
       laneAccount: ledger?.laneAccount ?? null, reviewRequired: ledger?.reviewRequired ?? null,
       needsReview: Object.entries(ledger?.accounts || {}).filter(([, entry]) => entry.needsReview).map(([id]) => id),
       quarantines: ledger?.quarantines ?? [], ...base };
@@ -816,5 +962,5 @@ async function status({ config, openStore, proxyEnv }) {
   await pending(config);
   if (await fileInfo(config.lockPath, { optional: true })) fail('LOCKED');
   if (!isDeepStrictEqual(ledger, await readLedger(config))) fail('LANE_CONFLICT');
-  return { status: 'status', ledger, ...base };
+  return { status: 'status', ledger, displayLock: displayLockState, ...base };
 }
