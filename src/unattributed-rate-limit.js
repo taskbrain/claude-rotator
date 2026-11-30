@@ -187,12 +187,13 @@ export function createReactiveConfirmLimiter({ now, limits = REACTIVE_CONFIRM_LI
       list.push(now());
       starts.set(account.id, list);
     },
-    /** 照会の結果を覚える。'exhausted' は覚えない（その口座は枯渇として扱われる）。 */
+    /** 照会の結果を覚える。'not-exhausted' は60秒、'failed'・'undecided'（判定できない結果）は30秒。'exhausted' は覚えない。 */
     remember(account, accessToken, result) {
       const byToken = memoryOf(account.id);
       const key = credentialKey(accessToken);
       if (result === 'not-exhausted') byToken.set(key, { until: now() + limits.notExhaustedMs, reason: 'recent-not-exhausted' });
       else if (result === 'failed') byToken.set(key, { until: now() + limits.failureMs, reason: 'recent-failure' });
+      else if (result === 'undecided') byToken.set(key, { until: now() + limits.failureMs, reason: 'recent-undecided' });
       else byToken.delete(key);
     },
   };

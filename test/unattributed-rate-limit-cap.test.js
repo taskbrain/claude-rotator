@@ -216,6 +216,17 @@ describe('createReactiveConfirmLimiter', () => {
     assert.equal(limiter.blockReason(account, 'token-a'), null);
   });
 
+  it('remembers an undecided result for 30 seconds with its own reason', () => {
+    const { clock, now } = fakeClock();
+    const limiter = createReactiveConfirmLimiter({ now });
+    const account = { id: 'acct_1' };
+    limiter.remember(account, 'token-a', 'undecided');
+    clock.ms += 29_999;
+    assert.equal(limiter.blockReason(account, 'token-a'), 'recent-undecided');
+    clock.ms += 1;
+    assert.equal(limiter.blockReason(account, 'token-a'), null);
+  });
+
   it('allows 12 new confirmations per account per hour, but joining one in flight is free', () => {
     const { clock, now } = fakeClock();
     const start = clock.ms;
@@ -530,6 +541,38 @@ describe('proxy: limits on Fable usage confirmations', () => {
     assert.ok(proxy.logLines.some(line => /result=skipped reason=recent-not-exhausted/.test(line)));
     assert.ok(proxy.logLines.some(line => /rate-limit-hold-would-cap account=acct_1 rule=A count=4 sessions=2 spanSec=6/.test(line)));
   });
+
+  // 判定できない利用量の応答は「枯渇でない」と60秒覚えず、30秒（recent-undecided）だけ覚える。
+  const undecidedCases = [
+    ['no Fable window', () => ({ five_hour: { utilization: 0.2, resets_at: futureReset() } })],
+    ['a used-up five-hour window without a reset time', () => ({
+      five_hour: { utilization: 1, resets_at: null },
+      scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: 0.1, resets_at: futureReset() }],
+    })],
+    ['an empty list of limits', () => ({ scoped_weekly: [] })],
+  ];
+  for (const [label, payload] of undecidedCases) {
+    it(`does not remember ${label} as not-exhausted; asks again after 30 seconds`, async () => {
+      const { clock } = fakeClock(Date.now());
+      const upstream = await startUpstream({});
+      let usageCalls = 0;
+      const proxy = await startProxy(upstream, {
+        clock,
+        options: { usageFetcher: async () => { usageCalls += 1; return payload(); } },
+      });
+      assert.equal((await request(proxy.url, { model: 'claude-fable-5-1', session: 'session-fable-0001' })).status, 429);
+      assert.equal(usageCalls, 1);
+      clock.ms += 29_000;
+      await request(proxy.url, { model: 'claude-fable-5-1', session: 'session-fable-0001' });
+      assert.equal(usageCalls, 1, '30秒以内は照会しない');
+      assert.ok(proxy.logLines.some(line => /result=skipped reason=recent-undecided/.test(line)));
+      clock.ms += 1_001;
+      // 完了した照会は実時間で250ミリ秒だけ合流先として残るので、それが消えるのを待つ
+      await new Promise(resolve => setTimeout(resolve, 300));
+      await request(proxy.url, { model: 'claude-fable-5-1', session: 'session-fable-0001' });
+      assert.equal(usageCalls, 2, '30秒を過ぎたら照会する（60秒は待たない）');
+    });
+  }
 
   it('remembers a failed confirmation for 30 seconds', async () => {
     const { clock } = fakeClock(Date.now());

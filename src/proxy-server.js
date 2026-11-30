@@ -1893,10 +1893,17 @@ function createReactiveQuotaConfirmer({
         // 覚える分類は、再送先の有無ではなく利用量の結果で決める。新しい照会が始まっていて
         // この結果を採れないときは覚えない。
         if (authorizationGeneration != null) limiter?.remember(account, accessToken, 'exhausted');
-        else if (!usageObservationTracker.hasNewerStarted(result.observation)
-          && usageObservationFields(result.safeUsage).size > 1) {
-          // 判定に使える枠が1つも無い結果（項目の欠けた応答）は「枯渇でない」と覚えない。
-          limiter?.remember(account, accessToken, 'not-exhausted');
+        else if (!usageObservationTracker.hasNewerStarted(result.observation)) {
+          // 「枯渇でない」と覚えるのは、利用量がそう示したときだけ。判定できない結果
+          // （Fable の枠が無い・使い切った枠の戻る時刻が無い など）は失敗と同じ30秒だけ覚える。
+          const denied = usageEvidenceDeniesRequest(
+            usageObservationFields(result.safeUsage),
+            REACTIVE_QUOTA_EXHAUSTION_THRESHOLD,
+            modelFamily,
+            account.extendedQuotaScopes,
+            account.fableQuotaCompat,
+          );
+          limiter?.remember(account, accessToken, denied ? 'not-exhausted' : 'undecided');
         }
         logger?.(`${new Date().toISOString()} reactive-quota-confirmation account=${account.id} model=${modelFamily || 'unknown'} result=${confirmed ? 'confirmed' : 'not-confirmed'}`);
         return {
@@ -2710,6 +2717,31 @@ function usageEvidenceConfirmsRequest(fields, threshold, modelFamily, nowMs, ext
       && modelFamily
       && scopedUsageMatchesModelFamily(evidence, modelFamily, extended, fableCompat)
       && usageBucketConfirmsQuota(evidence, threshold, nowMs)
+    ) return true;
+  }
+  return false;
+}
+
+// 利用量が、この要求の系統の枠は切れていないと示しているか（判定できるか）。
+// - 共有の枠（five_hour / seven_day）があるなら、どれも利用率が読めて閾値未満であること
+//   （safeUsageObservation は、使い切ったのに戻る時刻の無い枠を null にする）。
+// - Fable の要求は、Fable の系統別の枠が読めて閾値未満であること。それ以外の要求は、共有の枠が1つ以上あること。
+function usageEvidenceDeniesRequest(fields, threshold, modelFamily, extended = false, fableCompat = false) {
+  const readable = bucket => Number.isFinite(Number(bucket?.utilization)) && bucket?.utilization !== null;
+  let sharedSeen = false;
+  for (const field of ['five_hour', 'seven_day']) {
+    if (!fields.has(field)) continue;
+    const bucket = fields.get(field);
+    if (!readable(bucket) || Number(bucket.utilization) >= threshold) return false;
+    sharedSeen = true;
+  }
+  if (modelFamily !== 'fable') return sharedSeen;
+  for (const [field, evidence] of fields) {
+    if (
+      isScopedUsageField(field)
+      && scopedUsageMatchesModelFamily(evidence, modelFamily, extended, fableCompat)
+      && readable(evidence)
+      && Number(evidence.utilization) < threshold
     ) return true;
   }
   return false;
