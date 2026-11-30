@@ -998,10 +998,6 @@ export function createProxyServer({
         if (reloadFiveHourWindow) accountManager.configureFiveHourWindow(await reloadFiveHourWindow());
         accountManager.setQuotaRecoveryPersistence(Boolean(stateWriter), usagePollingEnabled(config));
         warnWithoutUsagePolling();
-        // キャッシュ観測の再読込。セクションが無い・config.json 自体が無い
-        // （reloadObservability が undefined を返す）ときは既定へ戻す。
-        // **毎回 normalizeObservability() を通し直すこと。** 起動時の1回きりの
-        // 正規化を使い回すと、reload で入ってきた値にクランプが効かない。
         if (reloadUnattributedRateLimitCap) {
           const previousMode = unattributedRateLimitCap.mode;
           config.unattributedRateLimitCap = await reloadUnattributedRateLimitCap();
@@ -1010,6 +1006,10 @@ export function createProxyServer({
             logger?.(`${new Date().toISOString()} unattributed-rate-limit-cap mode=${unattributedRateLimitCap.mode} previous=${previousMode}`);
           }
         }
+        // キャッシュ観測の再読込。セクションが無い・config.json 自体が無い
+        // （reloadObservability が undefined を返す）ときは既定へ戻す。
+        // **毎回 normalizeObservability() を通し直すこと。** 起動時の1回きりの
+        // 正規化を使い回すと、reload で入ってきた値にクランプが効かない。
         if (reloadObservability) {
           const nextObservability = await reloadObservability();
           config.observability = nextObservability;
@@ -1830,6 +1830,15 @@ function createReactiveQuotaConfirmer({
       let clientAborted = false;
       let entry = null;
       try {
+        // 照会の上限は、実際に始める点（合流の確認・上限の確認・開始の記録を同じ同期区間）でも確かめる。
+        // admit() は 429 の見出しの時点、ここは本文を受け取った後なので、その間に上限へ達していることがある。
+        if (limiter && !inFlight.get(account)?.has(accessToken)) {
+          const reason = limiter.blockReason(account, accessToken);
+          if (reason) {
+            logger?.(`${new Date().toISOString()} reactive-quota-confirmation account=${account.id} model=${modelFamily || 'unknown'} result=skipped reason=${reason}`);
+            return { confirmed: false, replayTargets: new Map(), replayAuthorization: null };
+          }
+        }
         entry = fetchAndApply({ account, accessToken });
         entry.waiters += 1;
         const result = await waitForClientOrPromise(
@@ -1873,7 +1882,10 @@ function createReactiveQuotaConfirmer({
           ? new Map()
           : result.replayTargets;
         const confirmed = replayTargets.size > 0;
-        limiter?.remember(account, accessToken, confirmed ? 'confirmed' : 'not-exhausted');
+        // 覚える分類は、再送先の有無ではなく利用量の結果で決める。新しい照会が始まっていて
+        // この結果を採れないときは覚えない。
+        if (authorizationGeneration != null) limiter?.remember(account, accessToken, 'exhausted');
+        else if (!usageObservationTracker.hasNewerStarted(result.observation)) limiter?.remember(account, accessToken, 'not-exhausted');
         logger?.(`${new Date().toISOString()} reactive-quota-confirmation account=${account.id} model=${modelFamily || 'unknown'} result=${confirmed ? 'confirmed' : 'not-confirmed'}`);
         return {
           confirmed,
@@ -3241,6 +3253,7 @@ async function forwardWithRotation(options) {
         return;
       }
       if (await forwardCurrentUnavailableAccount({
+        unattributedRateLimit,
         req,
         res,
         body,
@@ -3457,6 +3470,10 @@ async function forwardWithRotation(options) {
     const result = await forwardOnce({
       unattributedRateLimit,
       countUnattributedRateLimit: firstUpstreamAttempt,
+      // 上限のセッションの区別は affinity の有無と関係なく、proxy 行の sid と同じ値を使う。
+      unattributedSession: affinityRequest?.sid ?? unattributedSessionOf(req, body),
+      // 「ほかに使える口座」の判定は、割り当てと同じ系統（日付付きの Fable id も Fable）で行う。
+      unattributedModelFamily: modelFamily,
       req,
       res,
       body,
@@ -3602,6 +3619,7 @@ async function forwardWithRotation(options) {
       return;
     }
     if (await forwardCurrentUnavailableAccount({
+      unattributedRateLimit,
       req,
       res,
       body,
@@ -3685,6 +3703,7 @@ function sendQuotaRecoveryWait(res, accountManager, modelFamily = null) {
 }
 
 async function forwardQuotaRecovery({
+  unattributedRateLimit = null,
   req, res, body, upstream, accountManager, secretStore, tokenRefresher, currentCredentialReader, currentProfileFetcher,
   allowLiveClaudeCodeCredentials, logger, upstreamIdleTimeoutMs, quotaShapeObserver, upstreamConnectTimeoutMs,
   upstreamConnectRetryDelayMs, modelFamily, requestEffort, observability, usageEvents, affinityRequest,
@@ -3809,6 +3828,7 @@ async function forwardQuotaRecovery({
       return false;
     }
     await forwardOnce({
+      unattributedRateLimit, countUnattributedRateLimit: false,
       req, res, body, upstream, account: probe.account, secret: freshSecret, accountManager, affinityLog: affinityRequest,
       passthroughErrors: true, allowReactiveQuotaConfirmation: false, allowQuotaRetry: false, allowAuthRefreshRetry: false,
       logger: null, upstreamIdleTimeoutMs, quotaShapeObserver, upstreamConnectTimeoutMs,
@@ -3843,6 +3863,7 @@ async function forwardQuotaRecovery({
 }
 
 async function forwardCurrentUnavailableAccount({
+  unattributedRateLimit = null,
   req,
   res,
   body,
@@ -3936,6 +3957,8 @@ async function forwardCurrentUnavailableAccount({
   if (req.aborted || res.destroyed || !accountManager.accounts.includes(account)) return false;
 
   await forwardOnce({
+    unattributedRateLimit,
+    countUnattributedRateLimit: false,
     req,
     res,
     body,
@@ -4433,6 +4456,8 @@ async function forwardOnceInner({
   // 429 を数えるのは countUnattributedRateLimit が真（論理要求の最初の送信）のときだけ。
   unattributedRateLimit = null,
   countUnattributedRateLimit = false,
+  unattributedSession = null,
+  unattributedModelFamily = null,
 }) {
   const target = configuredUpstreamTarget(req.url, upstream);
   const headers = buildUpstreamHeaders(req.headers, account, secret, observability);
@@ -4462,14 +4487,20 @@ async function forwardOnceInner({
   // 経緯: 2026-11-30、サブスクリプションでログインした Claude Code の起動直後の要求が
   // unified 系の枠ヘッダ（anthropic-ratelimit-unified-*）の無い 429 を受け、口座の一時停止で多数のセッションが
   // 別口座へ退避した（ほかの枠ヘッダの有無は記録されていない。docs/subscription-login-via-proxy.md）。
-  const holdRateLimitedAccount = responseHeaders => {
+  // alreadyUnavailable: 口座に既に停止の理由がある（従来どおり、ここでは停止を上書きしない）。
+  const holdRateLimitedAccount = (responseHeaders, { alreadyUnavailable = false } = {}) => {
     if (hasAccountRateLimitHeaders(responseHeaders)) {
-      accountManager.markRateLimited(account.id, retryAfterSeconds(responseHeaders, 60));
+      if (!alreadyUnavailable) accountManager.markRateLimited(account.id, retryAfterSeconds(responseHeaders, 60));
       return;
     }
-    logger?.(`${new Date().toISOString()} rate-limit-hold-skipped account=${account.id} method=${req.method} path=${target.pathname} reason=no-ratelimit-headers`);
+    if (!alreadyUnavailable) {
+      logger?.(`${new Date().toISOString()} rate-limit-hold-skipped account=${account.id} method=${req.method} path=${target.pathname} reason=no-ratelimit-headers`);
+    }
+    // 別の系統の枠だけが切れている口座でも、この系統で割り当てられた要求の 429 は数える。
     capUnattributedRateLimit(responseHeaders);
   };
+  // 429 の見出しを受け取った時点の印。Fable の照会を待ってから数えるときも、この時刻と順序で数える。
+  let unattributedSnapshot = null;
   // 同じ口座で枠ヘッダの無い 429 が成功を挟まず続いたときの上限（src/unattributed-rate-limit.js）。
   // mode=observe は判定だけ記録して止めない。mode=on で止める。ほかに使える口座が無ければ止めない。
   const capUnattributedRateLimit = responseHeaders => {
@@ -4477,11 +4508,12 @@ async function forwardOnceInner({
     const mode = unattributedRateLimit.mode();
     if (mode === 'off' || req.method !== 'POST' || target.pathname !== '/v1/messages') return;
     const decision = unattributedRateLimit.tracker.record(account, {
-      session: affinityLog?.sid ?? null,
+      session: unattributedSession,
       retryAfterSeconds: parseRetryAfterSeconds(responseHeaders?.['retry-after'], accountManager.now()),
+      snapshot: unattributedSnapshot,
     });
     if (!decision) return;
-    const family = requestModelFamily(body, accountManager.fableQuotaCompat);
+    const family = unattributedModelFamily;
     const otherUsable = accountManager.accounts.some(other => other !== account
       && accountManager.isAvailable(other, family)
       && accountManager.canSendWithUrgency(other, family));
@@ -4494,7 +4526,13 @@ async function forwardOnceInner({
       logger?.(`${new Date().toISOString()} rate-limit-hold-cap-skipped ${fields} reason=no-other-account`);
       return;
     }
+    // 既にもっと長い一時停止があれば短くしない。
+    if ((account.rateLimitedUntil ?? 0) >= accountManager.now() + decision.holdSeconds * 1000) {
+      logger?.(`${new Date().toISOString()} rate-limit-hold-cap-skipped ${fields} reason=already-held`);
+      return;
+    }
     accountManager.markRateLimited(account.id, decision.holdSeconds);
+    unattributedRateLimit.tracker.commitHold(account, decision.holdSeconds);
     logger?.(`${new Date().toISOString()} rate-limit-hold-capped ${fields}`);
   };
 
@@ -4581,9 +4619,9 @@ async function forwardOnceInner({
           ...(quotaRecoveryProbe ? { recoveryStatus: upstreamRes.statusCode } : {}),
         });
         quotaRecoveryProbe?.onResponse(probeObservation);
-        if (unattributedRateLimit && upstreamRes.statusCode >= 200 && upstreamRes.statusCode < 300
-          && req.method === 'POST' && target.pathname === '/v1/messages') {
-          unattributedRateLimit.tracker.success(account);
+        if (unattributedRateLimit && req.method === 'POST' && target.pathname === '/v1/messages') {
+          if (upstreamRes.statusCode >= 200 && upstreamRes.statusCode < 300) unattributedRateLimit.tracker.success(account);
+          else if (upstreamRes.statusCode === 429) unattributedSnapshot = unattributedRateLimit.tracker.snapshot(account);
         }
 
         // updateQuota の**後**に置く: off の構成と口座台帳の扱いを1分岐も変えないため。
@@ -4625,9 +4663,7 @@ async function forwardOnceInner({
             return false;
           }
           outcome = 'rate-limit-passthrough';
-          if (!unavailableReason) {
-            holdRateLimitedAccount(upstreamRes.headers);
-          }
+          holdRateLimitedAccount(upstreamRes.headers, { alreadyUnavailable: Boolean(unavailableReason) });
         }
 
         if (!passthroughErrors && upstreamRes.statusCode === 401) {
@@ -4754,9 +4790,7 @@ async function forwardOnceInner({
       outcome = 'rate-limit-passthrough';
       if (accountManager.accounts.includes(account)) {
         const unavailableReason = accountManager.unavailableReason(account);
-        if (!unavailableReason) {
-          holdRateLimitedAccount(upstreamResponse.headers);
-        }
+        holdRateLimitedAccount(upstreamResponse.headers, { alreadyUnavailable: Boolean(unavailableReason) });
       }
       bufferedPassthrough = true;
     }
@@ -5135,6 +5169,12 @@ function isConnectNetworkError(error) {
 async function sleep(ms) {
   if (ms <= 0) return;
   await new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// 上限のセッションの区別に使う sid（proxy 行の sid= と同じ）。affinity が off でも読む。
+function unattributedSessionOf(req, body) {
+  const key = sessionKeyFrom(req, body);
+  return key ? sidHash(key) : null;
 }
 
 function retryAfterSeconds(headers = {}, fallbackSeconds) {

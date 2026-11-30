@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto';
+
 // 枠ヘッダ（anthropic-ratelimit-*）の無い上流 429 が同じ口座で続いたときの上限と、
 // Fable の利用量照会（reactive confirmation）の回数の上限。
 //
 // 枠ヘッダの無い 429 は要求固有の拒否でありうるので、1回では口座を止めない（proxy-server.js の
 // holdRateLimitedAccount）。ただし同じ口座で成功を挟まず続くときは口座側の事情とみなし、短く止める。
 // 状態はプロキシのメモリ内だけに置き、保存しない（再起動で消えてよい）。
+// 口座は id で引く（POST /internal/reload は同じ口座でも新しいオブジェクトに作り直すため）。
 
 export const UNATTRIBUTED_RATE_LIMIT_MODES = Object.freeze(['observe', 'on', 'off']);
 
@@ -53,6 +56,8 @@ export function parseRetryAfterSeconds(value, nowMs) {
   if (raw == null) return null;
   const text = String(raw).trim();
   if (/^\d+$/.test(text)) return Number.parseInt(text, 10);
+  // 秒の整数でなければ HTTP 日時だけを受ける（"1.5" のような値は日時として読まない）。
+  if (!/[A-Za-z]/.test(text)) return null;
   const at = Date.parse(text);
   if (!Number.isFinite(at)) return null;
   return Math.max(0, Math.ceil((at - nowMs) / 1000));
@@ -65,33 +70,43 @@ const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
  * @param {{ now: () => number, limits?: typeof UNATTRIBUTED_RATE_LIMIT_DEFAULTS }} options
  */
 export function createUnattributedRateLimitTracker({ now, limits = UNATTRIBUTED_RATE_LIMIT_DEFAULTS }) {
-  const states = new WeakMap();
-  const stateOf = account => {
-    let state = states.get(account);
+  const states = new Map();
+  const stateOf = accountId => {
+    let state = states.get(accountId);
     if (!state) {
-      state = { events: [], lastHold: null };
-      states.set(account, state);
+      state = { events: [], epoch: 0, lastHold: null };
+      states.set(accountId, state);
     }
     return state;
   };
   return {
+    /** 429 の見出しを受け取った時点の印（時刻と、成功で進む世代）。照会を待ってから数えるときに使う。 */
+    snapshot(account) {
+      return { at: now(), epoch: stateOf(account.id).epoch };
+    },
     /** 同じ口座の /v1/messages の 2xx。数え直す。 */
     success(account) {
-      const state = states.get(account);
-      if (state) state.events = [];
+      const state = stateOf(account.id);
+      state.events = [];
+      state.epoch += 1;
     },
     /**
      * 枠ヘッダの無い 429 を1件数える。条件が成立したら判定を返し、数を0に戻す。
+     * snapshot を渡すと、その時刻で数え、見出しの後に成功があった（世代が進んだ）429 は数えない。
+     * 止めた（commitHold）ときだけ、次の倍の計算に使う履歴を残す。
      * @returns {null | { rule: 'A' | 'B', count: number, sessions: number, spanSeconds: number, holdSeconds: number }}
      */
-    record(account, { session = null, retryAfterSeconds = null } = {}) {
-      const at = now();
-      const state = stateOf(account);
-      state.events = state.events.filter(event => at - event.at <= limits.windowMs);
+    record(account, { session = null, retryAfterSeconds = null, snapshot = null } = {}) {
+      const state = stateOf(account.id);
+      if (snapshot && snapshot.epoch !== state.epoch) return null;
+      const at = snapshot ? snapshot.at : now();
       state.events.push({ at, session: session || 'none' });
+      state.events.sort((left, right) => left.at - right.at);
+      const latest = state.events[state.events.length - 1].at;
+      state.events = state.events.filter(event => latest - event.at <= limits.windowMs);
       const count = state.events.length;
       const sessions = new Set(state.events.map(event => event.session)).size;
-      const spanMs = at - state.events[0].at;
+      const spanMs = latest - state.events[0].at;
       let rule = null;
       if (count >= limits.spread.count && sessions >= limits.spread.sessions && spanMs >= limits.spread.spanMs) rule = 'A';
       else if (count >= limits.sustained.count && spanMs >= limits.sustained.spanMs) rule = 'B';
@@ -102,14 +117,26 @@ export function createUnattributedRateLimitTracker({ now, limits = UNATTRIBUTED_
         limits.holdMaxSeconds,
       );
       let holdSeconds = base;
-      if (state.lastHold && at - state.lastHold.endsAt <= limits.repeatWithinMs) {
-        holdSeconds = Math.min(limits.holdCeilingSeconds, Math.max(base, state.lastHold.seconds * 2));
+      if (state.lastHold) {
+        const sinceRelease = now() - state.lastHold.endsAt;
+        if (sinceRelease < 0) holdSeconds = Math.max(base, state.lastHold.seconds);
+        else if (sinceRelease <= limits.repeatWithinMs) {
+          holdSeconds = Math.min(limits.holdCeilingSeconds, Math.max(base, state.lastHold.seconds * 2));
+        }
       }
-      state.lastHold = { endsAt: at + holdSeconds * 1000, seconds: holdSeconds };
       state.events = [];
       return { rule, count, sessions, spanSeconds: Math.round(spanMs / 1000), holdSeconds };
     },
+    /** 実際に止めた。解除の時刻を、次の倍の計算に使う。 */
+    commitHold(account, holdSeconds) {
+      stateOf(account.id).lastHold = { endsAt: now() + holdSeconds * 1000, seconds: holdSeconds };
+    },
   };
+}
+
+/** トークンの生の値を持たないための指紋（メモリ内の鍵だけに使う）。 */
+export function credentialKey(accessToken) {
+  return createHash('sha256').update(String(accessToken)).digest('hex').slice(0, 16);
 }
 
 /**
@@ -117,35 +144,42 @@ export function createUnattributedRateLimitTracker({ now, limits = UNATTRIBUTED_
  * @param {{ now: () => number, limits?: typeof REACTIVE_CONFIRM_LIMITS }} options
  */
 export function createReactiveConfirmLimiter({ now, limits = REACTIVE_CONFIRM_LIMITS }) {
-  const memory = new WeakMap();
-  const starts = new WeakMap();
+  const memory = new Map();
+  const starts = new Map();
+  const memoryOf = accountId => {
+    let byToken = memory.get(accountId);
+    if (!byToken) {
+      byToken = new Map();
+      memory.set(accountId, byToken);
+    }
+    return byToken;
+  };
   return {
     /** 照会しない理由（照会してよければ null）。joinable は進行中の照会に合流できるとき。 */
     blockReason(account, accessToken, { joinable = false } = {}) {
       const at = now();
-      const remembered = memory.get(account)?.get(accessToken);
-      if (remembered && at < remembered.until) return remembered.reason;
+      const byToken = memoryOf(account.id);
+      for (const [key, entry] of byToken) if (at >= entry.until) byToken.delete(key);
+      const remembered = byToken.get(credentialKey(accessToken));
+      if (remembered) return remembered.reason;
       if (joinable) return null;
-      const recent = (starts.get(account) || []).filter(time => at - time < 3_600_000);
-      starts.set(account, recent);
+      const recent = (starts.get(account.id) || []).filter(time => at - time < 3_600_000);
+      starts.set(account.id, recent);
       return recent.length >= limits.perHour ? 'hourly-limit' : null;
     },
     /** 新しい照会を始めた。 */
     started(account) {
-      const list = starts.get(account) || [];
+      const list = starts.get(account.id) || [];
       list.push(now());
-      starts.set(account, list);
+      starts.set(account.id, list);
     },
-    /** 照会の結果を覚える。'confirmed' は覚えない（その口座は枯渇として扱われる）。 */
+    /** 照会の結果を覚える。'exhausted' は覚えない（その口座は枯渇として扱われる）。 */
     remember(account, accessToken, result) {
-      let byToken = memory.get(account);
-      if (!byToken) {
-        byToken = new Map();
-        memory.set(account, byToken);
-      }
-      if (result === 'not-exhausted') byToken.set(accessToken, { until: now() + limits.notExhaustedMs, reason: 'recent-not-exhausted' });
-      else if (result === 'failed') byToken.set(accessToken, { until: now() + limits.failureMs, reason: 'recent-failure' });
-      else byToken.delete(accessToken);
+      const byToken = memoryOf(account.id);
+      const key = credentialKey(accessToken);
+      if (result === 'not-exhausted') byToken.set(key, { until: now() + limits.notExhaustedMs, reason: 'recent-not-exhausted' });
+      else if (result === 'failed') byToken.set(key, { until: now() + limits.failureMs, reason: 'recent-failure' });
+      else byToken.delete(key);
     },
   };
 }

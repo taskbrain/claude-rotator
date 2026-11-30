@@ -25,7 +25,7 @@ function fakeClock(start = 1_800_000_000_000) {
 }
 
 describe('createUnattributedRateLimitTracker', () => {
-  const account = {};
+  const account = { id: 'acct_1' };
   const fire = (tracker, clock, steps) => {
     let decision = null;
     for (const [advanceMs, session, retryAfterSeconds] of steps) {
@@ -83,22 +83,64 @@ describe('createUnattributedRateLimitTracker', () => {
     assert.equal(other.record(account, { session: 's2' }), null, '古い3件は数えない');
   });
 
-  it('rounds retry-after into 10-60 seconds, doubles a repeat within 10 minutes up to 300, and resets after', () => {
+  it('rounds retry-after into 10-60 seconds, doubles a repeat within 10 minutes of an actual release up to 300, and resets after', () => {
     const { clock, now } = fakeClock();
     const tracker = createUnattributedRateLimitTracker({ now });
     const burst = retryAfterSeconds => fire(tracker, clock, [[0, 's1', retryAfterSeconds], [2_000, 's2', retryAfterSeconds], [2_000, 's1', retryAfterSeconds], [2_000, 's2', retryAfterSeconds]]);
-    assert.equal(burst(5).holdSeconds, 10);
+    const hold = retryAfterSeconds => {
+      const decision = burst(retryAfterSeconds);
+      tracker.commitHold(account, decision.holdSeconds);
+      return decision.holdSeconds;
+    };
+    assert.equal(hold(5), 10);
     clock.ms += 11 * 60_000;
-    assert.equal(burst(120).holdSeconds, 60);
+    assert.equal(hold(120), 60);
     clock.ms += 11 * 60_000;
-    assert.equal(burst(null).holdSeconds, 30);
-    assert.equal(burst(null).holdSeconds, 60, '解除前（10分以内）の再成立は倍');
+    assert.equal(hold(null), 30);
+    assert.equal(burst(null).holdSeconds, 30, '停止中の再成立は倍にしない');
     clock.ms += 60_000;
-    assert.equal(burst(null).holdSeconds, 120);
-    assert.equal(burst(null).holdSeconds, 240);
-    assert.equal(burst(null).holdSeconds, 300, '上限300秒');
+    assert.equal(hold(null), 60, '解除から10分以内の再成立は倍');
+    clock.ms += 61_000;
+    assert.equal(hold(null), 120);
+    clock.ms += 121_000;
+    assert.equal(hold(null), 240);
+    clock.ms += 241_000;
+    assert.equal(hold(null), 300, '上限300秒');
     clock.ms += 300_000 + 10 * 60_000 + 1;
     assert.equal(burst(null).holdSeconds, 30, '解除から10分を過ぎたら元に戻る');
+  });
+
+  it('does not double after decisions that did not hold (observe, or no other account)', () => {
+    const { clock, now } = fakeClock();
+    const tracker = createUnattributedRateLimitTracker({ now });
+    const burst = () => fire(tracker, clock, [[0, 's1'], [2_000, 's2'], [2_000, 's1'], [2_000, 's2']]);
+    assert.equal(burst().holdSeconds, 30);
+    clock.ms += 60_000;
+    assert.equal(burst().holdSeconds, 30);
+  });
+
+  it('keys state by account id, so a reload that rebuilds account objects keeps the count', () => {
+    const { clock, now } = fakeClock();
+    const tracker = createUnattributedRateLimitTracker({ now });
+    for (const session of ['s1', 's2', 's1']) { clock.ms += 2_000; tracker.record({ id: 'acct' }, { session }); }
+    clock.ms += 2_000;
+    assert.equal(tracker.record({ id: 'acct' }, { session: 's2' })?.rule, 'A');
+  });
+
+  it('counts at the header time, and drops a 429 whose headers came before a later success', () => {
+    const { clock, now } = fakeClock();
+    const tracker = createUnattributedRateLimitTracker({ now });
+    const early = tracker.snapshot(account);
+    clock.ms += 2_000;
+    tracker.success(account);
+    assert.equal(tracker.record(account, { session: 's1', snapshot: early }), null);
+    const snapshots = [];
+    for (let index = 0; index < 4; index += 1) { snapshots.push(tracker.snapshot(account)); clock.ms += 2_000; }
+    clock.ms += 30_000;
+    let decision = null;
+    for (const [index, snapshot] of snapshots.entries()) decision = tracker.record(account, { session: `s${index % 2}`, snapshot });
+    assert.equal(decision?.rule, 'A');
+    assert.equal(decision.spanSeconds, 6, '見出しの時刻で幅を測る');
   });
 });
 
@@ -109,6 +151,7 @@ describe('parseRetryAfterSeconds / normalizeUnattributedRateLimitCap', () => {
     assert.equal(parseRetryAfterSeconds(['7'], now), 7);
     assert.equal(parseRetryAfterSeconds('Tue, 01 Dec 2026 00:00:20 GMT', now), 20);
     assert.equal(parseRetryAfterSeconds('soon', now), null);
+    assert.equal(parseRetryAfterSeconds('1.5', now), null, '小数は日時として読まない');
     assert.equal(parseRetryAfterSeconds(undefined, now), null);
   });
 
@@ -124,7 +167,7 @@ describe('createReactiveConfirmLimiter', () => {
   it('remembers not-exhausted for 60s and failures for 30s per token', () => {
     const { clock, now } = fakeClock();
     const limiter = createReactiveConfirmLimiter({ now });
-    const account = {};
+    const account = { id: 'acct_1' };
     limiter.remember(account, 'token-a', 'not-exhausted');
     assert.equal(limiter.blockReason(account, 'token-a'), 'recent-not-exhausted');
     assert.equal(limiter.blockReason(account, 'token-b'), null, 'トークンが替われば使わない');
@@ -141,7 +184,7 @@ describe('createReactiveConfirmLimiter', () => {
     const { clock, now } = fakeClock();
     const start = clock.ms;
     const limiter = createReactiveConfirmLimiter({ now });
-    const account = {};
+    const account = { id: 'acct_1' };
     for (let index = 0; index < 12; index += 1) {
       assert.equal(limiter.blockReason(account, 'token-a'), null, `start ${index + 1}`);
       limiter.started(account);
@@ -149,7 +192,8 @@ describe('createReactiveConfirmLimiter', () => {
     }
     assert.equal(limiter.blockReason(account, 'token-a'), 'hourly-limit', '13回目');
     assert.equal(limiter.blockReason(account, 'token-a', { joinable: true }), null);
-    assert.equal(limiter.blockReason({}, 'token-a'), null, '別の口座は別に数える');
+    assert.equal(limiter.blockReason({ id: 'acct_2' }, 'token-a'), null, '別の口座は別に数える');
+    assert.equal(limiter.blockReason({ id: 'acct_1' }, 'token-a'), 'hourly-limit', '作り直した口座オブジェクトでも数は残る');
     clock.ms = start + 3_600_000;
     assert.equal(limiter.blockReason(account, 'token-a'), null, '最初の1件が1時間より古くなった');
   });
@@ -374,6 +418,14 @@ describe('proxy: cap on repeated 429s without anthropic-ratelimit-* headers', ()
     assert.equal(logLines.some(line => /rate-limit-hold-(capped|would-cap)/.test(line)), false, '内部の再送の 429 は数えない');
   });
 
+  it('tells sessions apart even when session affinity is off', async () => {
+    const { clock } = fakeClock(Date.now());
+    const upstream = await startUpstream({});
+    const proxy = await startProxy(upstream, { clock, config: { sessionAffinity: { mode: 'off' } } });
+    await spreadBurst(proxy, clock, { skipPin: true });
+    assert.ok(proxy.logLines.some(line => /rate-limit-hold-would-cap account=acct_1 rule=A count=4 sessions=2 spanSec=6/.test(line)));
+  });
+
   it('switches mode on POST /internal/reload', async () => {
     const { clock } = fakeClock(Date.now());
     const upstream = await startUpstream({});
@@ -417,6 +469,30 @@ describe('proxy: limits on Fable usage confirmations', () => {
     await request(proxy.url, { model: 'claude-fable-5-1', session: 'session-fable-0001' });
     assert.equal(usageCalls, 2, '60秒を過ぎたら照会する');
     assert.equal(upstream.seen.length, 3, '別口座へ再送しない');
+  });
+
+  it('counts Fable 429s from two sessions, confirmed once and then skipped, as rule A', async () => {
+    const { clock } = fakeClock(Date.now());
+    const upstream = await startUpstream({});
+    let usageCalls = 0;
+    const proxy = await startProxy(upstream, {
+      clock,
+      options: {
+        usageFetcher: async () => {
+          usageCalls += 1;
+          return { scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: 0.1, resets_at: futureReset() }] };
+        },
+      },
+    });
+    await pinSessionsToAcct1(proxy, clock, proxy.state);
+    const sessions = ['session-cap-0001', 'session-cap-0002', 'session-cap-0001', 'session-cap-0002'];
+    for (const [index, session] of sessions.entries()) {
+      if (index > 0) clock.ms += 2_000;
+      assert.equal((await request(proxy.url, { model: 'claude-fable-5-1', session })).status, 429);
+    }
+    assert.equal(usageCalls, 1, '照会は最初の1回だけ');
+    assert.ok(proxy.logLines.some(line => /result=skipped reason=recent-not-exhausted/.test(line)));
+    assert.ok(proxy.logLines.some(line => /rate-limit-hold-would-cap account=acct_1 rule=A count=4 sessions=2 spanSec=6/.test(line)));
   });
 
   it('remembers a failed confirmation for 30 seconds', async () => {
