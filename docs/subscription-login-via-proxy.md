@@ -93,6 +93,48 @@ proxy 行の `outcome=rate-limit-passthrough` と usage-events の `outcome` の
   停止を保つ。
 - **全口座が使えないとき**の 429→529/403 の書き換え（`degrade`）は台帳の状態で決まるので、枠ヘッダの有無では変えない。
 
-残る危険: 口座全体の事情で枠ヘッダの無い 429 が続く場合、その口座に固定されたセッションは同じ口座で 429 を受け続ける
-（枠ヘッダ付きの 429 と、利用量のポーリングによる枠切れの検知は従来どおり効く）。本番反映の後は
-`rate-limit-hold-skipped` の行を口座ごとに数えて見張る。戻すときは、前の版のプロキシへ入れ替える（設定の切り替えは無い）。
+### 同じ口座で続いたときの上限（`src/unattributed-rate-limit.js`）
+
+1回では止めないが、同じ口座で成功を挟まず続くときは口座側の事情とみなし、短く止める。
+
+- 数えるもの: 通常の割り当ての `POST /v1/messages` で返った、枠ヘッダの無い上流 429（口座ごと、プロキシのメモリ内。保存しない）。
+  論理要求の最初の送信だけを数え、内部の再送（トークン更新後の再送、別口座への再送）・回復の探り・利用量のポーリングは数えない。
+- 数え直し: 同じ口座の `/v1/messages` で 2xx が1件あれば0に戻す。直近180秒より古いものは数えない。
+- 止める条件（どちらか）:
+  - A（広がり）: 4回以上・2セッション以上（セッション ID の無い要求はまとめて1つ）・最初から最後まで5秒以上。
+  - B（持続）: 6回以上・最初から最後まで60秒以上（セッション数は問わない）。
+  - 同じ秒に重なる1セッションの起動直後の要求の束（2026-11-30 の事例）は、どちらにも当たらない。
+- 止める秒数: retry-after（秒数か HTTP 日時。無ければ30秒）を10〜60秒に丸める。前の停止の解除から10分以内に
+  再び成立したら倍にし、上限は300秒。
+- その系統でほかに使える口座が無いときは止めない。
+- ログ: `rate-limit-hold-would-cap`（observe）、`rate-limit-hold-capped`（on で止めた）、
+  `rate-limit-hold-cap-skipped ... reason=no-other-account`（on だがほかに口座が無い）。項目は
+  `account= rule=A|B count= sessions= spanSec= holdSec=`。
+
+#### 切り替え（mode）
+
+`config.json` の `unattributedRateLimitCap.mode` で決める。`/internal/health` の `unattributedRateLimitCap` で今の値が読める。
+
+| mode | 動き |
+|---|---|
+| `observe`（既定。鍵が無い・読めない値のときも） | 判定だけ記録して止めない（`rate-limit-hold-would-cap`） |
+| `on` | 条件が成立したら止める |
+| `off` | 数えない |
+
+有効にする（別の承認を取ってから）:
+
+```bash
+# config.json に "unattributedRateLimitCap": { "mode": "on" } を足す（ほかの鍵は変えない）
+curl -s -X POST http://127.0.0.1:37891/internal/reload
+curl -s http://127.0.0.1:37891/internal/health | jq .unattributedRateLimitCap   # "on"
+```
+
+戻す: 鍵を消す（または `"observe"`）→ `POST /internal/reload`。プロキシの再起動は要らない。
+切り替えると `unattributed-rate-limit-cap mode=<新> previous=<前>` が1行出る。数えた途中の値は切り替えても残る。
+
+### Fable の利用量照会の上限（最初から有効）
+
+- 同じ口座・同じトークンで「枯渇でない」と確かめた結果を60秒、照会の失敗・時間切れを30秒覚え、その間は照会せずに
+  元の 429 を返す（上の上限の数には入れる）。トークンが替われば覚えた結果は使わない。
+- 新しい照会の開始は、口座ごとに直近1時間で12回まで。進行中の照会に合流するのは数えない。
+- 照会しなかったときは `reactive-quota-confirmation ... result=skipped reason=recent-not-exhausted|recent-failure|hourly-limit`。

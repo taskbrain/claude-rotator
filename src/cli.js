@@ -503,6 +503,7 @@ async function runServer({ write }) {
     reloadFiveHourWindow: () => loadConfig().then(readFiveHourWindow),
     // logMaxBytes だけは reload では効かない（fd は起動時に開くため。README に明記）。
     reloadObservability: () => loadConfig().then(nextConfig => nextConfig?.observability),
+    reloadUnattributedRateLimitCap: () => loadConfig().then(nextConfig => nextConfig?.unattributedRateLimitCap),
     logger,
     savedState,
     credentialChangedAccountIds,
