@@ -550,7 +550,43 @@ describe('proxy: limits on Fable usage confirmations', () => {
       scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: 0.1, resets_at: futureReset() }],
     })],
     ['an empty list of limits', () => ({ scoped_weekly: [] })],
+    ['a five-hour window without a utilization', () => ({
+      five_hour: {},
+      scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: 0.1, resets_at: futureReset() }],
+    })],
+    ['a Fable window without a utilization', () => ({
+      scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: null, resets_at: futureReset() }],
+    })],
   ];
+  // 判定できる「枯渇でない」は60秒のまま（明示の null は「その枠が無い」）。
+  const decidedCases = [
+    ['an explicit null five-hour window', () => ({
+      five_hour: null,
+      scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: 0.1, resets_at: futureReset() }],
+    })],
+    ['readable shared and Fable windows', () => ({
+      five_hour: { utilization: 0.3, resets_at: futureReset() },
+      seven_day: { utilization: 0.5, resets_at: futureReset() },
+      scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: 0.1, resets_at: futureReset() }],
+    })],
+  ];
+  for (const [label, payload] of decidedCases) {
+    it(`remembers ${label} as not-exhausted for 60 seconds`, async () => {
+      const { clock } = fakeClock(Date.now());
+      const upstream = await startUpstream({});
+      let usageCalls = 0;
+      const proxy = await startProxy(upstream, {
+        clock,
+        options: { usageFetcher: async () => { usageCalls += 1; return payload(); } },
+      });
+      await request(proxy.url, { model: 'claude-fable-5-1', session: 'session-fable-0001' });
+      clock.ms += 31_000;
+      await new Promise(resolve => setTimeout(resolve, 300));
+      await request(proxy.url, { model: 'claude-fable-5-1', session: 'session-fable-0001' });
+      assert.equal(usageCalls, 1, '60秒以内は照会しない');
+      assert.ok(proxy.logLines.some(line => /result=skipped reason=recent-not-exhausted/.test(line)));
+    });
+  }
   for (const [label, payload] of undecidedCases) {
     it(`does not remember ${label} as not-exhausted; asks again after 30 seconds`, async () => {
       const { clock } = fakeClock(Date.now());

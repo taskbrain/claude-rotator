@@ -1776,6 +1776,8 @@ function createReactiveQuotaConfirmer({
         });
         return {
           observation,
+          // 照会の結果を覚える分類（usageEvidenceDeniesRequest）は、台帳用に丸める前の利用量で見る。
+          usage,
           safeUsage,
           result,
           replayTargets,
@@ -1897,7 +1899,7 @@ function createReactiveQuotaConfirmer({
           // 「枯渇でない」と覚えるのは、利用量がそう示したときだけ。判定できない結果
           // （Fable の枠が無い・使い切った枠の戻る時刻が無い など）は失敗と同じ30秒だけ覚える。
           const denied = usageEvidenceDeniesRequest(
-            usageObservationFields(result.safeUsage),
+            result.usage,
             REACTIVE_QUOTA_EXHAUSTION_THRESHOLD,
             modelFamily,
             account.extendedQuotaScopes,
@@ -2722,29 +2724,26 @@ function usageEvidenceConfirmsRequest(fields, threshold, modelFamily, nowMs, ext
   return false;
 }
 
-// 利用量が、この要求の系統の枠は切れていないと示しているか（判定できるか）。
-// - 共有の枠（five_hour / seven_day）があるなら、どれも利用率が読めて閾値未満であること
-//   （safeUsageObservation は、使い切ったのに戻る時刻の無い枠を null にする）。
-// - Fable の要求は、Fable の系統別の枠が読めて閾値未満であること。それ以外の要求は、共有の枠が1つ以上あること。
-function usageEvidenceDeniesRequest(fields, threshold, modelFamily, extended = false, fableCompat = false) {
-  const readable = bucket => Number.isFinite(Number(bucket?.utilization)) && bucket?.utilization !== null;
+// 利用量が、この要求の系統の枠は切れていないと示しているか（判定できるか）。台帳用に丸める前の利用量で見る。
+// - 共有の枠（five_hour / seven_day）: 明示の null（その枠が無い）は判定を妨げない。それ以外で鍵があるなら、
+//   利用率が数値で読めて閾値未満であること（利用率の無い枠・使い切った枠は判定できない／枯渇の側）。
+// - Fable の要求: Fable に当たる系統別の枠が1つ以上あり、そのすべてが数値で読めて閾値未満であること。
+//   それ以外の系統（今の呼び出し経路では通らない）: 読める共有の枠が1つ以上あること。
+function usageEvidenceDeniesRequest(usage, threshold, modelFamily, extended = false, fableCompat = false) {
+  const readableBelow = bucket => typeof bucket?.utilization === 'number'
+    && Number.isFinite(bucket.utilization)
+    && bucket.utilization < threshold;
   let sharedSeen = false;
   for (const field of ['five_hour', 'seven_day']) {
-    if (!fields.has(field)) continue;
-    const bucket = fields.get(field);
-    if (!readable(bucket) || Number(bucket.utilization) >= threshold) return false;
+    if (!Object.prototype.hasOwnProperty.call(usage || {}, field) || usage[field] === null) continue;
+    if (!readableBelow(usage[field])) return false;
     sharedSeen = true;
   }
   if (modelFamily !== 'fable') return sharedSeen;
-  for (const [field, evidence] of fields) {
-    if (
-      isScopedUsageField(field)
-      && scopedUsageMatchesModelFamily(evidence, modelFamily, extended, fableCompat)
-      && readable(evidence)
-      && Number(evidence.utilization) < threshold
-    ) return true;
-  }
-  return false;
+  if (!Array.isArray(usage?.scoped_weekly)) return false;
+  const matching = usage.scoped_weekly.filter(limit => limit && typeof limit === 'object'
+    && scopedUsageMatchesModelFamily(limit, modelFamily, extended, fableCompat));
+  return matching.length > 0 && matching.every(readableBelow);
 }
 
 function usageBucketConfirmsQuota(bucket, threshold, nowMs) {
