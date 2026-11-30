@@ -12257,7 +12257,8 @@ describe('session affinity wiring', () => {
       clock,
       upstream: ({ req, res }) => {
         if (!rateLimited || req.headers.authorization !== 'Bearer token-acct_a') return false;
-        res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '60' });
+        // 口座の枠による短期の制限（枠ヘッダ付き）。止まってもバインドは変えない、という意図を保つ
+        res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '60', 'anthropic-ratelimit-requests-remaining': '0' });
         res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } }));
         return true;
       },

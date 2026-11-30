@@ -597,7 +597,9 @@ export function createProxyServer({
         : {}),
     };
   }
-  // GET /internal/session/<sid>[?family=<系統>] の本文。読むだけ（表も台帳も書き換えない）。
+  // GET /internal/session/<sid>[?family=<系統>] の本文。セッション固定の表は書き換えない。
+  // 口座の値は /internal/status と同じ getStatus() で読むため、台帳には /internal/status と同じ
+  // 期限切れの整理（過ぎた停止期限の解除など）だけが起きる。
   // sid は proxy 行の `sid=` と同じ「セッション鍵の SHA-256 先頭12桁」。statusline が
   // stdin の session_id から同じ値を作り、そのセッションを実際に処理している口座の値を読むための口。
   // セッション固定が off・表に無い・期限切れのときは `session: null`（200）を返す。
@@ -831,7 +833,13 @@ export function createProxyServer({
         return;
       }
 
-      if (req.method === 'GET' && req.url.startsWith('/internal/session/')) {
+      if (req.url.startsWith('/internal/session/')) {
+        // GET 以外もここで止め、内部パスを上流へ送らない。
+        if (req.method !== 'GET') {
+          res.setHeader('Allow', 'GET');
+          sendJson(res, 405, { error: 'method not allowed' });
+          return;
+        }
         const [statusCode, payload] = sessionStatusJson(req.url);
         sendJson(res, statusCode, payload);
         return;
@@ -3634,6 +3642,9 @@ async function forwardQuotaRecovery({
   let status = null;
   let notBefore = null;
   const validIdentity = () => accountManager.isCurrentQuotaRecovery(probe);
+  // 回復の探りは、すでに使えない口座へ「戻ったか」を確かめる要求なので、429 は枠ヘッダの有無に
+  // かかわらず「まだ戻っていない」の合図として停止を保つ（Fable の枠切れの 429 は枠ヘッダを持たないことがある）。
+  // 通常の要求の 429 は forwardOnceInner の holdRateLimitedAccount が別の基準で扱う。
   const holdRateLimit = () => {
     if ((status !== 429 && result !== 'rate-limit') || !validIdentity()) return;
     const now = accountManager.quotaRecovery.referenceTime();
@@ -4384,7 +4395,8 @@ async function forwardOnceInner({
   // 写像しなければ null のままなので、ログ行は現行と1文字も変わらない。
   let degradeLog = null;
 
-  // 上流 429 で口座を一時停止（markRateLimited）にする単一の入口。
+  // 通常の要求で上流 429 を受けたときに口座を一時停止（markRateLimited）にする入口
+  // （回復の探り＝すでに使えない口座への確認は、forwardQuotaRecovery の holdRateLimit が従来どおり扱う）。
   // 枠を示すヘッダ（anthropic-ratelimit-*）が1つも無い 429 は、口座の枠ではなくその要求だけの
   // 事情とみなし、口座を止めずに応答をそのまま返す（下の素通しは従来どおり）。
   // 経緯: 2026-11-30、サブスクリプションでログインした Claude Code の起動直後の要求が

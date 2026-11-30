@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 案④の起動スクリプト（試験用）
+# 案④の起動スクリプト（試験用・macOS 専用: security / nc -G / stat -f を使う）
 #
 # 別の CLAUDE_CONFIG_DIR に保存した claude.ai のログイン（サブスクリプション）で Claude Code を起動し、
 # 推論の要求だけを本番プロキシ（ANTHROPIC_BASE_URL）へ送る。ANTHROPIC_AUTH_TOKEN は外す。
@@ -54,13 +54,33 @@ fi
 case "${CONFIG_DIR}/" in
   "${HOME}/.claude/"*|"${HOME}/.config/claude-rotator/"*|"${HOME}/.config/") die "本番の設定の場所は使えません: ${CONFIG_DIR}" ;;
 esac
-if [ -e "${CONFIG_DIR}" ]; then
-  real_dir="$(cd "${CONFIG_DIR}" && pwd -P)"
-  real_home_claude="$( [ -d "${HOME}/.claude" ] && cd "${HOME}/.claude" && pwd -P || echo "${HOME}/.claude")"
-  case "${real_dir}/" in
-    "${real_home_claude}/"*|"$(cd "${HOME}" && pwd -P)/") die "本番の設定フォルダを指しています（実体 ${real_dir}）" ;;
-  esac
-fi
+case "${CONFIG_DIR}/" in
+  *//*|*/./*|*/../*) die "パスに // ・ . ・ .. を含めないでください: ${CONFIG_DIR}" ;;
+esac
+# 実体のパス。まだ無い部分は、存在する最も近い親の実体（シンボリックリンクを解いたもの）に足して求める
+physical_path() {
+  local p="$1" rest=""
+  while [ ! -e "$p" ] && [ "$p" != "/" ]; do
+    rest="/${p##*/}${rest}"
+    p="${p%/*}"; [ -n "$p" ] || p="/"
+  done
+  [ -d "$p" ] || return 1
+  p="$(cd "$p" && pwd -P)" || return 1
+  [ "$p" = "/" ] && p=""
+  printf '%s%s' "$p" "$rest"
+}
+real_dir="$(physical_path "${CONFIG_DIR}")" || die "設定フォルダの親を確かめられません: ${CONFIG_DIR}"
+real_home="$(physical_path "${HOME}")" || die "HOME を確かめられません"
+real_home_claude="$(physical_path "${HOME}/.claude")" || real_home_claude="${real_home}/.claude"
+real_rotator="$(physical_path "${HOME}/.config/claude-rotator")" || real_rotator="${real_home}/.config/claude-rotator"
+real_config="$(physical_path "${HOME}/.config")" || real_config="${real_home}/.config"
+case "${real_dir}/" in
+  "${real_home_claude}/"*|"${real_rotator}/"*|"${real_home}/"|"${real_config}/") die "本番の設定の場所を指しています（実体 ${real_dir}）" ;;
+esac
+# 呼び出し側の --settings は受け付けない（API キー系の env や apiKeyHelper を持ち込めてしまうため）
+for arg in "$@"; do
+  case "$arg" in --settings|--settings=*) die "--settings は渡せません（statusLine はこのスクリプトが渡します）" ;; esac
+done
 [ -x "${CLAUDE_BIN}" ] || die "claude が見つかりません: ${CLAUDE_BIN}"
 
 # 試験用の settings.json に API キー系の設定が入っていたら止める（キーの名前だけを見る。値は読まない）
@@ -150,15 +170,9 @@ case "${MODE}" in
     settings_args=()
     sl_cmd="$(statusline_command)"
     statusline_command_ok "${sl_cmd}" || die "CLAUDE_ROTATOR_STATUSLINE_COMMAND に改行・タブなどの制御文字は使えません"
-    has_settings_arg=0
-    for arg in "$@"; do
-      case "$arg" in --settings|--settings=*) has_settings_arg=1 ;; esac
-    done
-    if [ -n "${sl_cmd}" ] && [ "${has_settings_arg}" = "0" ]; then
+    if [ -n "${sl_cmd}" ]; then
       settings_args=(--settings "$(statusline_settings_json "${sl_cmd}")")
       echo "statusLine を渡します: ${sl_cmd}" >&2
-    elif [ "${has_settings_arg}" = "1" ]; then
-      echo "引数に --settings があるので、statusLine は渡しません" >&2
     fi
     echo "案④で起動します: 設定フォルダ ${CONFIG_DIR} / ANTHROPIC_BASE_URL=${PROXY_URL} / ANTHROPIC_AUTH_TOKEN なし" >&2
     exec env "${UNSET_ARGS[@]}" \

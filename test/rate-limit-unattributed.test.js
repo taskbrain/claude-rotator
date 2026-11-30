@@ -38,7 +38,7 @@ async function startUpstream(headersFor) {
   return { url, seen };
 }
 
-async function startProxy(upstreamUrl, logLines, extraConfig = {}) {
+async function startProxy(upstreamUrl, logLines, extraConfig = {}, extraOptions = {}) {
   const secretStore = new MemorySecretStore();
   for (const id of ['acct_1', 'acct_2']) await secretStore.set(id, { accessToken: `access-token-${id}` });
   const accountManager = new AccountManager({
@@ -50,6 +50,7 @@ async function startProxy(upstreamUrl, logLines, extraConfig = {}) {
     secretStore,
     config: { upstream: upstreamUrl, usagePolling: { enabled: false }, ...extraConfig },
     logger: line => logLines.push(line),
+    ...extraOptions,
   }));
   return { url, accountManager };
 }
@@ -112,11 +113,23 @@ describe('upstream 429 without anthropic-ratelimit-* headers', () => {
 });
 
 describe('upstream 429 without anthropic-ratelimit-* headers on a Fable request', () => {
-  it('does not hold the account either', async () => {
+  // Fable の枠切れの 429 は枠ヘッダを持たないことがあるため、従来どおり同じ口座の利用量で確かめる
+  // （利用量が枯渇を示したときだけ別口座へ1回再送する。既存の proxy-server.test.js が扱う）。
+  // 利用量が枯渇を示さなければ、口座を止めずに元の 429 をそのまま返す。
+  it('confirms via same-account usage only, then returns the 429 without holding the account', async () => {
     const upstream = await startUpstream({ headers: {} });
-    const proxy = await startProxy(upstream.url, []);
+    let usageCalls = 0;
+    const proxy = await startProxy(upstream.url, [], {}, {
+      usageFetcher: async () => {
+        usageCalls += 1;
+        return { scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: 0.1, resets_at: new Date(Date.now() + 86_400_000).toISOString() }] };
+      },
+    });
     const response = await post(proxy.url, 'claude-fable-5-1');
-    assert.equal(response.status, 429);
+    assert.equal(response.status, 429, 'そのまま返す');
+    assert.match(response.body, /rate_limit_error/);
+    assert.equal(usageCalls, 1, '差し替えた利用量の口だけを使う（外へ出ない）');
+    assert.equal(upstream.seen.length, 1, '別口座へ再送しない');
     const account = proxy.accountManager.accounts.find(item => item.id === 'acct_1');
     assert.equal(account.rateLimitedUntil ?? null, null);
   });

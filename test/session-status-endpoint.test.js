@@ -134,7 +134,18 @@ describe('GET /internal/session/<sid>', () => {
     assert.equal(badFamily.status, 400);
   });
 
-  it('does not change the affinity table (read only)', async () => {
+  it('answers other methods locally with 405 and never forwards them upstream', async () => {
+    let upstreamHits = 0;
+    const upstreamUrl = await listen(http.createServer((req, res) => { upstreamHits += 1; req.resume(); res.end('{}'); }));
+    const proxy = await startProxy(upstreamUrl);
+    for (const method of ['HEAD', 'POST', 'PUT', 'DELETE']) {
+      const response = await request(`${proxy.url}/internal/session/0123456789ab`, { method });
+      assert.equal(response.status, 405, method);
+    }
+    assert.equal(upstreamHits, 0);
+  });
+
+  it('does not change the affinity table', async () => {
     const proxy = await startProxy(await startUpstream());
     await ask(proxy.url, 'session-readonly-0001');
     const before = await request(`${proxy.url}/internal/status`);

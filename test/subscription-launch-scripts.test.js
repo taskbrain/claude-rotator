@@ -1,7 +1,7 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -137,10 +137,18 @@ describe('scripts/statusline-session-account.sh', () => {
 
   it('refuses non-loopback base URLs and odd session ids without any request', async () => {
     const home = await tempDir();
+    const seen = [];
+    const trap = await listen(http.createServer((req, res) => { seen.push(req.url); res.end('{}'); }));
+    const trapHostPort = trap.slice('http://'.length);
     for (const [base, sessionId] of [
       ['https://api.anthropic.com', 'session-0001'],
       ['http://127.0.0.1:1/path', 'session-0001'],
       ['http://127.0.0.1:1', 'bad id with spaces'],
+      ['http://127.0.0.1:1', 'x'.repeat(129)],
+      [`http://127.0.0.1:1@${trapHostPort}`, 'session-0001'],
+      [`http://localhost:1@${trapHostPort}`, 'session-0001'],
+      [`${trap}?q=1`, 'session-0001'],
+      [`${trap}#frag`, 'session-0001'],
     ]) {
       const result = await run('bash', [HELPER], {
         env: baseEnv(home, { ANTHROPIC_BASE_URL: base }),
@@ -149,6 +157,7 @@ describe('scripts/statusline-session-account.sh', () => {
       assert.equal(result.code, 1, base);
       assert.equal(result.stdout, '');
     }
+    assert.deepEqual(seen, []);
   });
 });
 
@@ -215,13 +224,37 @@ describe('scripts/launch-subscription-via-proxy.sh', () => {
     assert.equal(seen.env.ANTHROPIC_AUTH_TOKEN, null);
   });
 
-  it('proxy mode leaves a caller-supplied --settings alone', { skip: process.platform !== 'darwin' && 'nc -G は macOS の書式' }, async () => {
+  it('refuses a caller-supplied --settings in every mode, before launching', async () => {
     const { home, configDir, fakeClaude, record } = await fixture();
-    const proxyUrl = await listen(http.createServer((req, res) => res.end()));
-    const result = await run('bash', [LAUNCH, 'proxy', '--settings', '{}'], {
-      env: baseEnv(home, { CLAUDE_ROTATOR_TEST_CONFIG_DIR: configDir, CLAUDE_BIN: fakeClaude, CLAUDE_ROTATOR_PROXY_URL: proxyUrl }),
-    });
-    assert.equal(result.code, 0, result.stderr);
-    assert.deepEqual(JSON.parse(await readFile(record, 'utf8')).args, ['--settings', '{}']);
+    for (const args of [['proxy', '--settings', '{}'], ['login', '--settings={}'], ['proxy', '--model', 'haiku', '--settings', 'x.json']]) {
+      const result = await run('bash', [LAUNCH, ...args], {
+        env: baseEnv(home, { CLAUDE_ROTATOR_TEST_CONFIG_DIR: configDir, CLAUDE_BIN: fakeClaude, CLAUDE_ROTATOR_PROXY_URL: 'http://127.0.0.1:1' }),
+      });
+      assert.equal(result.code, 1, args.join(' '));
+      assert.match(result.stderr, /--settings は渡せません/);
+    }
+    await assert.rejects(access(record));
+  });
+
+  it('refuses a not-yet-created config dir whose parent resolves into production config, and dot segments', async () => {
+    const { home, fakeClaude, record } = await fixture();
+    await mkdir(join(home, '.config', 'claude-rotator'), { recursive: true });
+    await symlink(join(home, '.config', 'claude-rotator'), join(home, 'alias-rotator'));
+    await symlink(join(home, '.claude'), join(home, 'alias-claude'));
+    for (const dir of [
+      join(home, 'alias-rotator', 'new-test'),
+      join(home, 'alias-claude', 'nested', 'new-test'),
+      `${home}/work/../.claude/new-test`,
+      `${home}/./.claude-rotator-test-y`,
+    ]) {
+      const result = await run('bash', [LAUNCH, 'login'], {
+        env: baseEnv(home, { CLAUDE_ROTATOR_TEST_CONFIG_DIR: dir, CLAUDE_BIN: fakeClaude }),
+      });
+      assert.equal(result.code, 1, dir);
+      assert.match(result.stderr, /止めました/);
+    }
+    await assert.rejects(access(join(home, '.config', 'claude-rotator', 'new-test')));
+    await assert.rejects(access(join(home, '.claude', 'nested')));
+    await assert.rejects(access(record));
   });
 });

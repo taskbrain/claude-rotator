@@ -25,28 +25,23 @@ command -v curl >/dev/null 2>&1 || exit 1
 
 base="${ANTHROPIC_BASE_URL:-http://127.0.0.1:37891}"
 base="${base%/}"
-case "$base" in
-  http://127.0.0.1:[0-9]*|http://localhost:[0-9]*) ;;
-  *) exit 1 ;;
-esac
-case "${base#http://}" in
-  */*) exit 1 ;;
-esac
+# 接続先はループバックの数値ポートだけ。ユーザー情報（@）・パス・クエリ・断片を含む値は通さない。
+[[ "$base" =~ ^http://(127\.0\.0\.1|localhost):[0-9]{1,5}$ ]] || exit 1
 
 timeout="${CLAUDE_ROTATOR_SESSION_TIMEOUT:-0.5}"
 [[ "$timeout" =~ ^[0-9]+(\.[0-9]+)?$ ]] || timeout=0.5
 
 # 古いプロキシは /internal/session/ を知らず、その要求を上流へ転送してしまう。
 # /internal/health の features に session-status があるときだけ問い合わせる。
-health="$(curl -fsS --max-time "$timeout" "${base}/internal/health" 2>/dev/null)" || exit 1
+health="$(curl -fsS --noproxy '*' --max-time "$timeout" "${base}/internal/health" 2>/dev/null)" || exit 1
 printf '%s' "$health" | jq -e '(.features // []) | index("session-status") != null' >/dev/null 2>&1 || exit 1
 
 fields="$(printf '%s' "$input" | jq -r '[(.session_id // "" | tostring), (.model.id // "" | tostring)] | @tsv' 2>/dev/null)" || exit 1
 session_id="${fields%%$'\t'*}"
 model_id="${fields#*$'\t'}"
 [ -n "$session_id" ] || exit 1
-# プロキシのセッション鍵と同じ形だけを通す（それ以外の値は送らない）
-[[ "$session_id" =~ ^[A-Za-z0-9._:-]{1,200}$ ]] || exit 1
+# プロキシのセッション鍵（src/session-key.js: 128文字まで）と同じ形だけを通す
+[[ "$session_id" =~ ^[A-Za-z0-9._:-]{1,128}$ ]] || exit 1
 
 if command -v shasum >/dev/null 2>&1; then
   sid="$(printf '%s' "$session_id" | shasum -a 256 | cut -c1-12)"
@@ -60,7 +55,7 @@ fi
 family=""
 case "$model_id" in *fable*) family="?family=fable" ;; esac
 
-body="$(curl -fsS --max-time "$timeout" "${base}/internal/session/${sid}${family}" 2>/dev/null)" || exit 1
+body="$(curl -fsS --noproxy '*' --max-time "$timeout" "${base}/internal/session/${sid}${family}" 2>/dev/null)" || exit 1
 
 out="$(printf '%s' "$body" | jq -r '
   (.session // null) as $s
@@ -69,7 +64,7 @@ out="$(printf '%s' "$body" | jq -r '
     | if $a == null then empty else
       ($a.quota // {}) as $q
       | (first(($q.weeklyScoped // [])[] | select(.key == "fable")) // {}) as $fb
-      | (($a.name // $a.id // "") | tostring | gsub("[\n\r\t]"; " ")),
+      | (($a.name // $a.id // "") | tostring | gsub("[[:cntrl:]]"; " ")),
         (if $q.unified7d == null then "" else ($q.unified7d * 100 | round | tostring) end),
         (if $q.unified7dReset == null then "0" else ($q.unified7dReset / 1000 | floor | tostring) end),
         (if $fb.utilization == null then "" else ($fb.utilization * 100 | round | tostring) end),
