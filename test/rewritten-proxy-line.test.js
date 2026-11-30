@@ -70,7 +70,7 @@ async function startUpstream(handler) {
 // Codex pool is unusable.
 async function runUpstream429({ extraHeaders = {}, warmBridge = false } = {}) {
   const { upstream, seen } = await startUpstream((req, res) => {
-    res.writeHead(429, { 'Content-Type': 'application/json', ...extraHeaders });
+    res.writeHead(429, { 'Content-Type': 'application/json', 'anthropic-ratelimit-requests-remaining': '0', ...extraHeaders });
     res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'upstream throttled' } }));
   });
   let bridgeUrl = null;
