@@ -2609,6 +2609,18 @@ function scopedUsageMatchesModelFamily(limit, modelFamily, extended = false, fab
   return isFableScopeIdentity(label, extended, fableCompat);
 }
 
+/**
+ * 上流の応答に、口座の枠（サブスクリプションの unified 枠、API キーの要求・トークン上限）を示す
+ * `anthropic-ratelimit-*` ヘッダが1つでもあるか。値の妥当性は見ない（名前だけ）。
+ *
+ * @param {object|null|undefined} headers Node の応答ヘッダ（名前は小文字）。
+ * @returns {boolean}
+ */
+export function hasAccountRateLimitHeaders(headers) {
+  if (!headers || typeof headers !== 'object') return false;
+  return Object.keys(headers).some(name => name.toLowerCase().startsWith('anthropic-ratelimit-'));
+}
+
 function unifiedQuotaHeaderEvidence(headers, threshold, nowMs) {
   const parsed = parseRateLimitHeaders(headers);
   const windows = [
@@ -4310,6 +4322,19 @@ async function forwardOnceInner({
   // 写像しなければ null のままなので、ログ行は現行と1文字も変わらない。
   let degradeLog = null;
 
+  // 上流 429 で口座を一時停止（markRateLimited）にする単一の入口。
+  // 枠を示すヘッダ（anthropic-ratelimit-*）が1つも無い 429 は、口座の枠ではなくその要求だけの
+  // 事情とみなし、口座を止めずに応答をそのまま返す（下の素通しは従来どおり）。
+  // 経緯: 2026-11-30、サブスクリプションでログインした Claude Code の起動直後の要求が
+  // 枠ヘッダの無い 429 を受け、口座の一時停止で多数のセッションが別口座へ退避した。
+  const holdRateLimitedAccount = responseHeaders => {
+    if (hasAccountRateLimitHeaders(responseHeaders)) {
+      accountManager.markRateLimited(account.id, retryAfterSeconds(responseHeaders, 60));
+      return;
+    }
+    logger?.(`${new Date().toISOString()} rate-limit-hold-skipped account=${account.id} method=${req.method} path=${target.pathname} reason=no-ratelimit-headers`);
+  };
+
   // 応答ヘッダ送出点（P-c :writeUpstreamResponseHead / P-e / P-g1）の単一の判定。
   // 写像したときは自分で本文まで書き切り、`false` を返して上流チャンクを流さない
   // （流すと 529 の本文の後ろへ上流 429 の本文が継ぎ足され、Content-Length も壊れる）。
@@ -4432,7 +4457,7 @@ async function forwardOnceInner({
           }
           outcome = 'rate-limit-passthrough';
           if (!unavailableReason) {
-            accountManager.markRateLimited(account.id, retryAfterSeconds(upstreamRes.headers, 60));
+            holdRateLimitedAccount(upstreamRes.headers);
           }
         }
 
@@ -4561,7 +4586,7 @@ async function forwardOnceInner({
       if (accountManager.accounts.includes(account)) {
         const unavailableReason = accountManager.unavailableReason(account);
         if (!unavailableReason) {
-          accountManager.markRateLimited(account.id, retryAfterSeconds(upstreamResponse.headers, 60));
+          holdRateLimitedAccount(upstreamResponse.headers);
         }
       }
       bufferedPassthrough = true;

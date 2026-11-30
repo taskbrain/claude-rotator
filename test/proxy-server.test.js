@@ -10335,7 +10335,9 @@ describe('Claude 全枯渇 429 の 529 写像を7系統へ結線する', () => {
     const upstream = await listen(http.createServer((req, res) => {
       req.resume();
       upstreamSeen.push(req.headers.authorization);
-      res.writeHead(429, { 'Content-Type': 'application/json', 'x-path-test': 'p-e' });
+      res.writeHead(429, { 'Content-Type': 'application/json',
+        // 口座の枠による 429 には anthropic-ratelimit-* が付く（無い 429 は口座を止めない）。
+        'anthropic-ratelimit-requests-remaining': '0', 'x-path-test': 'p-e' });
       res.end(upstreamBody);
     }));
     cleanupAfterTest(async () => close(upstream.server));
@@ -10580,7 +10582,9 @@ describe('Claude 全枯渇 429 の 529 写像を7系統へ結線する', () => {
       req.resume();
       upstreamSeen.push(req.headers.authorization);
       if (req.headers.authorization === 'Bearer access-token-acct_1') {
-        res.writeHead(429, { 'Content-Type': 'application/json', 'x-path-test': 'p-f' });
+        res.writeHead(429, { 'Content-Type': 'application/json',
+        // 口座の枠による 429 には anthropic-ratelimit-* が付く（無い 429 は口座を止めない）。
+        'anthropic-ratelimit-requests-remaining': '0', 'x-path-test': 'p-f' });
         res.end(upstreamBody);
         return;
       }
@@ -11302,7 +11306,7 @@ describe('写像フィールドを既存の proxy ログ行へ併記する', () 
     });
     const upstream = await listen(http.createServer((req, res) => {
       req.resume();
-      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.writeHead(429, { 'Content-Type': 'application/json', 'anthropic-ratelimit-requests-remaining': '0' });
       res.end(upstreamBody);
     }));
     cleanupAfterTest(async () => close(upstream.server));
