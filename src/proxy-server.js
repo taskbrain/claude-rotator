@@ -597,6 +597,59 @@ export function createProxyServer({
         : {}),
     };
   }
+  // GET /internal/session/<sid>[?family=<系統>] の本文。読むだけ（表も台帳も書き換えない）。
+  // sid は proxy 行の `sid=` と同じ「セッション鍵の SHA-256 先頭12桁」。statusline が
+  // stdin の session_id から同じ値を作り、そのセッションを実際に処理している口座の値を読むための口。
+  // セッション固定が off・表に無い・期限切れのときは `session: null`（200）を返す。
+  function sessionStatusJson(url) {
+    const parsed = new URL(url, 'http://claude-rotator.local');
+    const sid = parsed.pathname.slice('/internal/session/'.length);
+    if (!/^[0-9a-f]{12}$/.test(sid)) {
+      return [400, {
+        type: 'error',
+        error: { type: 'invalid_request_error', message: 'sid must be 12 lowercase hex characters' },
+      }];
+    }
+    const familyParam = parsed.searchParams.get('family');
+    if (familyParam !== null && !/^[a-z0-9-]{1,32}$/.test(familyParam)) {
+      return [400, {
+        type: 'error',
+        error: { type: 'invalid_request_error', message: 'family must match [a-z0-9-]{1,32}' },
+      }];
+    }
+    const status = accountManager.getStatus();
+    const mode = sessionAffinity ? (sessionAffinitySettings?.mode ?? 'off') : 'off';
+    const view = sessionAffinity && mode !== 'off'
+      ? sessionAffinity.peek(sid, { modelFamily: familyParam })
+      : null;
+    const byId = new Map((status.accounts || []).map(item => [item.id, item]));
+    const accountView = id => {
+      if (typeof id !== 'string') return null;
+      const item = byId.get(id);
+      if (!item) return { id, name: null, status: null, quota: null };
+      return { id: item.id, name: item.name ?? null, status: item.status ?? null, quota: item.quota ?? null };
+    };
+    return [200, {
+      sid,
+      family: familyParam,
+      affinityMode: mode,
+      currentAccount: status.currentAccount ?? null,
+      currentAccountName: status.currentAccountName ?? null,
+      session: view
+        ? {
+          lastSent: accountView(view.lastSent),
+          detour: accountView(view.detour),
+          bound: accountView(view.bound),
+          home: view.home,
+          families: view.families,
+          lastSeen: view.lastSeen,
+          requests: view.requests,
+          switches: view.switches,
+        }
+        : null,
+    }];
+  }
+
   // status JSON の末尾へ足す `alerts` 節。見張りが無い・`alerts` の設定が無いときは
   // キー自体を出さないので、その構成の JSON は現行とバイト同一である。
   function statusJson(status = accountManager.getStatus()) {
@@ -758,6 +811,9 @@ export function createProxyServer({
           ok: true,
           currentAccount: accountManager.getStatus().currentAccount,
           ...(serviceGeneration ? { serviceGeneration } : {}),
+          // 読み取り口の有無。古い版は /internal/session/ を知らず上流へ転送してしまうので、
+          // statusline 側はこれを見てから問い合わせる。
+          features: ['session-status'],
         });
         return;
       }
@@ -772,6 +828,12 @@ export function createProxyServer({
           await usageScheduler.refreshNow();
         }
         sendJson(res, 200, statusJson());
+        return;
+      }
+
+      if (req.method === 'GET' && req.url.startsWith('/internal/session/')) {
+        const [statusCode, payload] = sessionStatusJson(req.url);
+        sendJson(res, statusCode, payload);
         return;
       }
 

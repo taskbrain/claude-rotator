@@ -681,6 +681,24 @@ export class SessionAffinity {
   }
 
   /**
+   * 指紋（`sidHash` の値）でそのセッションのバインドを読む。**表は一切書き換えない**
+   * （期限切れの行も落とさず `null` を返すだけ。時計の逆行の丸めもしない）。
+   * `GET /internal/session/<sid>` 専用の読み取り口。
+   *
+   * @param {string} hash セッション鍵の SHA-256 先頭12桁。
+   * @param {{modelFamily?:string|null, now?:number}} [options]
+   * @returns {object|null} `snapshot` に、前の要求を実際に送った口座 `lastSent` を足したもの。
+   */
+  peek(hash, { modelFamily = null, now = this.now() } = {}) {
+    if (typeof hash !== 'string' || !/^[0-9a-f]{12}$/.test(hash)) return null;
+    const entry = this.entries.get(hash);
+    if (!entry) return null;
+    const idle = !Number.isFinite(entry.lastSeen) || Math.max(0, now - entry.lastSeen) > this.idleTtlMs;
+    if (idle && !held(entry)) return null;
+    return { ...snapshot(hash, entry, modelFamily), lastSent: typeof entry.lastSent === 'string' ? entry.lastSent : null };
+  }
+
+  /**
    * `runtime-state.json` へ相乗りさせる表のスナップショット。
    * 含めるのは ①12桁ハッシュ ②口座ラベル ③系統別副バインド ④epoch ms ⑤切替回数だけで、
    * 秘密・メールアドレス・生 UUID は含まない。**世代番号 `gen` は保存しない**。
