@@ -246,6 +246,8 @@ describe('scripts/launch-subscription-via-proxy.sh', () => {
       join(home, 'alias-claude', 'nested', 'new-test'),
       `${home}/work/../.claude/new-test`,
       `${home}/./.claude-rotator-test-y`,
+      join(home, '.CLAUDE', 'new-test'),
+      join(home, '.Config', 'Claude-Rotator', 'new-test'),
     ]) {
       const result = await run('bash', [LAUNCH, 'login'], {
         env: baseEnv(home, { CLAUDE_ROTATOR_TEST_CONFIG_DIR: dir, CLAUDE_BIN: fakeClaude }),
@@ -255,6 +257,7 @@ describe('scripts/launch-subscription-via-proxy.sh', () => {
     }
     await assert.rejects(access(join(home, '.config', 'claude-rotator', 'new-test')));
     await assert.rejects(access(join(home, '.claude', 'nested')));
+    await assert.rejects(access(join(home, '.claude', 'new-test')));
     await assert.rejects(access(record));
   });
 });

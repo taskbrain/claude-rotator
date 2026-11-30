@@ -74,8 +74,11 @@ real_home="$(physical_path "${HOME}")" || die "HOME を確かめられません"
 real_home_claude="$(physical_path "${HOME}/.claude")" || real_home_claude="${real_home}/.claude"
 real_rotator="$(physical_path "${HOME}/.config/claude-rotator")" || real_rotator="${real_home}/.config/claude-rotator"
 real_config="$(physical_path "${HOME}/.config")" || real_config="${real_home}/.config"
-case "${real_dir}/" in
-  "${real_home_claude}/"*|"${real_rotator}/"*|"${real_home}/"|"${real_config}/") die "本番の設定の場所を指しています（実体 ${real_dir}）" ;;
+# macOS の既定のボリュームは大文字小文字を区別しないので、小文字にそろえて比べる（区別するボリュームでは止めすぎるだけ）
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+case "$(lower "${real_dir}")/" in
+  "$(lower "${real_home_claude}")/"*|"$(lower "${real_rotator}")/"*|"$(lower "${real_home}")/"|"$(lower "${real_config}")/")
+    die "本番の設定の場所を指しています（実体 ${real_dir}）" ;;
 esac
 # 呼び出し側の --settings は受け付けない（API キー系の env や apiKeyHelper を持ち込めてしまうため）
 for arg in "$@"; do

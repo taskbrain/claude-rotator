@@ -8,7 +8,8 @@ import { createProxyServer, hasAccountRateLimitHeaders } from '../src/proxy-serv
 
 // 枠ヘッダ（anthropic-ratelimit-*）の無い上流 429 で口座を止めないこと。
 // 経緯: 2026-11-30、サブスクリプションでログインした Claude Code の起動直後の要求が
-// 枠ヘッダの無い 429 を受け、口座の一時停止で本番の多数のセッションが別口座へ退避した。
+// unified 系の枠ヘッダの無い 429 を受け、口座の一時停止で本番の多数のセッションが別口座へ退避した
+// （ほかの枠ヘッダの有無は記録されていない）。
 
 const cleanups = [];
 afterEach(async () => {

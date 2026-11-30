@@ -142,6 +142,19 @@ describe('GET /internal/session/<sid>', () => {
       const response = await request(`${proxy.url}/internal/session/0123456789ab`, { method });
       assert.equal(response.status, 405, method);
     }
+    // 絶対 URI 形式（http://host/internal/session/...）でも、上流へは送らない
+    const target = new URL(proxy.url);
+    for (const method of ['GET', 'POST']) {
+      const status = await new Promise((resolve, reject) => {
+        const req = http.request({
+          hostname: target.hostname, port: target.port, method,
+          path: `${upstreamUrl}/internal/session/0123456789ab`,
+        }, res => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(status, method === 'GET' ? 200 : 405, `absolute ${method}`);
+    }
     assert.equal(upstreamHits, 0);
   });
 

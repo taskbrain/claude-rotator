@@ -10,7 +10,7 @@ claude-rotator のプロキシ（`ANTHROPIC_BASE_URL`）へ送る形。`ANTHROPI
 - 起動: `scripts/launch-subscription-via-proxy.sh`（`check` / `login` / `proxy` / `direct` / `settings-json`）。
   **macOS 専用**（Keychain の `security`、`nc -G`、`stat -f` を使う）。
 - 設定フォルダは、まだ無い部分も含めて実体のパスを確かめ、本番の `~/.claude`・`~/.config/claude-rotator`・`~/.config`・`~` を
-  指すときは止める（シンボリックリンク経由・`.`・`..` を含むパスも止める）。
+  指すときは止める（シンボリックリンク経由・`.`・`..` を含むパス、大文字小文字だけが違う綴りも止める）。
 
 ## 入力欄の下の表示（statusLine）
 
@@ -39,8 +39,9 @@ claude-rotator のプロキシ（`ANTHROPIC_BASE_URL`）へ送る形。`ANTHROPI
     それぞれ `{ id, name, status, quota }`。`quota` は `/internal/status` の口座と同じ形。
   - 表に無い・期限切れ・セッション固定が `off` のときは `session: null`（200）。形の違う `sid` は 400。
   - セッション固定の表は書き換えない（期限切れの行も落とさない）。口座の値は `/internal/status` と同じ `getStatus()` で
-    読むため、台帳には `/internal/status` と同じ期限切れの整理（過ぎた停止期限の解除など）だけが起きる。
-  - `GET` 以外はプロキシの中で 405 を返し、上流へは送らない。
+    読むため、台帳には `/internal/status` を読んだときと同じ更新（過ぎた停止期限の解除などの整理、それに伴うイベントの記録、
+    回復確認が有効なときの時計の観測）が起きる。
+  - `GET` 以外はプロキシの中で 405 を返し、上流へは送らない（絶対 URI 形式の要求も同じ）。
 - `GET /internal/health` に `features: ["session-status"]` を足した。
   古い版は `/internal/session/` を知らず、その要求を上流へ転送してしまうので、使う側はこれを先に確かめる。
 - `scripts/statusline-session-account.sh`: statusLine の stdin（公式 <https://code.claude.com/docs/en/statusline> の
@@ -88,7 +89,7 @@ proxy 行の `outcome=rate-limit-passthrough` と usage-events の `outcome` の
 
 - **Fable の要求**: Fable の枠切れの 429 は枠ヘッダを持たないことがあるため、枠ヘッダが無くても同じ口座の利用量で
   確かめる。利用量が枯渇を示したときだけ別口座へ1回再送し、示さなければ口座を止めずに元の 429 を返す。
-- **回復の探り**（すでに使えない口座が戻ったかを確かめる要求）: 429 は枠ヘッダの有無にかかわらず「まだ戻っていない」として
+- **回復の探り**（その系統で通常の割り当てに選べる口座が無いとき、止まっている口座が戻ったかを確かめる要求）: 429 は枠ヘッダの有無にかかわらず「まだ戻っていない」として
   停止を保つ。
 - **全口座が使えないとき**の 429→529/403 の書き換え（`degrade`）は台帳の状態で決まるので、枠ヘッダの有無では変えない。
 

@@ -598,8 +598,8 @@ export function createProxyServer({
     };
   }
   // GET /internal/session/<sid>[?family=<系統>] の本文。セッション固定の表は書き換えない。
-  // 口座の値は /internal/status と同じ getStatus() で読むため、台帳には /internal/status と同じ
-  // 期限切れの整理（過ぎた停止期限の解除など）だけが起きる。
+  // 口座の値は /internal/status と同じ getStatus() で読むため、台帳には /internal/status を読んだときと同じ
+  // 更新（過ぎた停止期限の解除などの整理、それに伴うイベントの記録、回復確認が有効なときの時計の観測）が起きる。
   // sid は proxy 行の `sid=` と同じ「セッション鍵の SHA-256 先頭12桁」。statusline が
   // stdin の session_id から同じ値を作り、そのセッションを実際に処理している口座の値を読むための口。
   // セッション固定が off・表に無い・期限切れのときは `session: null`（200）を返す。
@@ -833,7 +833,10 @@ export function createProxyServer({
         return;
       }
 
-      if (req.url.startsWith('/internal/session/')) {
+      // 絶対 URI 形式（http://host/internal/session/...）でも同じ判定にする（転送側は解析済みの pathname を使うため）。
+      let requestPathname = '';
+      try { requestPathname = new URL(req.url, 'http://claude-rotator.local').pathname; } catch { /* 解析できない形は下の既存処理へ */ }
+      if (requestPathname.startsWith('/internal/session/')) {
         // GET 以外もここで止め、内部パスを上流へ送らない。
         if (req.method !== 'GET') {
           res.setHeader('Allow', 'GET');
@@ -4400,7 +4403,8 @@ async function forwardOnceInner({
   // 枠を示すヘッダ（anthropic-ratelimit-*）が1つも無い 429 は、口座の枠ではなくその要求だけの
   // 事情とみなし、口座を止めずに応答をそのまま返す（下の素通しは従来どおり）。
   // 経緯: 2026-11-30、サブスクリプションでログインした Claude Code の起動直後の要求が
-  // 枠ヘッダの無い 429 を受け、口座の一時停止で多数のセッションが別口座へ退避した。
+  // unified 系の枠ヘッダ（anthropic-ratelimit-unified-*）の無い 429 を受け、口座の一時停止で多数のセッションが
+  // 別口座へ退避した（ほかの枠ヘッダの有無は記録されていない。docs/subscription-login-via-proxy.md）。
   const holdRateLimitedAccount = responseHeaders => {
     if (hasAccountRateLimitHeaders(responseHeaders)) {
       accountManager.markRateLimited(account.id, retryAfterSeconds(responseHeaders, 60));
