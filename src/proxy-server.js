@@ -348,10 +348,11 @@ export function createProxyServer({
     tracker: createUnattributedRateLimitTracker({ now: () => accountManager.now(), limits: unattributedRateLimitLimits }),
     mode: () => unattributedRateLimitCap.mode,
   };
+  const reactiveConfirmLimiter = createReactiveConfirmLimiter({ now: () => accountManager.now(), limits: reactiveConfirmLimits });
   const reactiveQuotaConfirmer = createReactiveQuotaConfirmer({
     accountManager,
     secretStore,
-    limiter: createReactiveConfirmLimiter({ now: () => accountManager.now(), limits: reactiveConfirmLimits }),
+    limiter: reactiveConfirmLimiter,
     currentCredentialReader,
     usageFetcher,
     usageRequestOptions,
@@ -910,6 +911,12 @@ export function createProxyServer({
             duplicateRefreshAccounts,
           });
           const credentialChangedIds = accountManager.replaceAccounts(accounts);
+          // 上限と照会の上限の状態は口座の id で持つ。上流の口座が替わった・消えた id の分は捨てる。
+          {
+            const knownIds = new Set(accountManager.accounts.map(account => account.id));
+            unattributedRateLimit.tracker.retain(id => knownIds.has(id) && !credentialChangedIds.includes(id));
+            reactiveConfirmLimiter.retain(id => knownIds.has(id) && !credentialChangedIds.includes(id));
+          }
           // `replaceAccounts` の直後に evictAccounts → prune。
           // 台帳に残ったまま資格情報が別物になった口座は戻り値で届き、台帳から
           // 消えた口座は prune 側が拾う。**同じ口座が両方で処理されることはない**
@@ -1852,7 +1859,8 @@ function createReactiveQuotaConfirmer({
           || result.stale
           || !accountManager.accounts.includes(account)
         ) {
-          if (!clientAborted) limiter?.remember(account, accessToken, 'failed');
+          // 時間切れだけを照会の失敗として覚える（reload で口座が作り直された・古い結果は失敗ではない）。
+          if (!clientAborted && entry.expired && accountManager.accounts.includes(account)) limiter?.remember(account, accessToken, 'failed');
           return { confirmed: false, replayTargets: new Set() };
         }
         const directEvidence = !usageObservationTracker.hasNewerStarted(result.observation)
@@ -1885,7 +1893,11 @@ function createReactiveQuotaConfirmer({
         // 覚える分類は、再送先の有無ではなく利用量の結果で決める。新しい照会が始まっていて
         // この結果を採れないときは覚えない。
         if (authorizationGeneration != null) limiter?.remember(account, accessToken, 'exhausted');
-        else if (!usageObservationTracker.hasNewerStarted(result.observation)) limiter?.remember(account, accessToken, 'not-exhausted');
+        else if (!usageObservationTracker.hasNewerStarted(result.observation)
+          && usageObservationFields(result.safeUsage).size > 1) {
+          // 判定に使える枠が1つも無い結果（項目の欠けた応答）は「枯渇でない」と覚えない。
+          limiter?.remember(account, accessToken, 'not-exhausted');
+        }
         logger?.(`${new Date().toISOString()} reactive-quota-confirmation account=${account.id} model=${modelFamily || 'unknown'} result=${confirmed ? 'confirmed' : 'not-confirmed'}`);
         return {
           confirmed,
@@ -1898,7 +1910,9 @@ function createReactiveQuotaConfirmer({
           } : null,
         };
       } catch (error) {
-        if (!clientAborted) limiter?.remember(account, accessToken, 'failed');
+        if (!clientAborted && accountManager.accounts.includes(account) && error?.code !== 'REACTIVE_QUOTA_ACCOUNT_STALE') {
+          limiter?.remember(account, accessToken, 'failed');
+        }
         logger?.(`${new Date().toISOString()} reactive-quota-confirmation account=${account.id} model=${modelFamily || 'unknown'} result=failed errorType=${error?.code || error?.name || 'unknown'}`);
         return { confirmed: false, replayTargets: new Map(), replayAuthorization: null };
       } finally {
@@ -4507,6 +4521,8 @@ async function forwardOnceInner({
     if (!unattributedRateLimit || !countUnattributedRateLimit) return;
     const mode = unattributedRateLimit.mode();
     if (mode === 'off' || req.method !== 'POST' || target.pathname !== '/v1/messages') return;
+    // reload で作り直される前の口座の遅れて届いた 429 は数えない（口座が替わっていれば別の口座の数になるため）。
+    if (!accountManager.accounts.includes(account)) return;
     const decision = unattributedRateLimit.tracker.record(account, {
       session: unattributedSession,
       retryAfterSeconds: parseRetryAfterSeconds(responseHeaders?.['retry-after'], accountManager.now()),
@@ -4518,17 +4534,21 @@ async function forwardOnceInner({
       && accountManager.isAvailable(other, family)
       && accountManager.canSendWithUrgency(other, family));
     const fields = `account=${account.id} rule=${decision.rule} count=${decision.count} sessions=${decision.sessions} spanSec=${decision.spanSeconds} holdSec=${decision.holdSeconds}`;
+    // 止めない理由（止めてよければ null）。
+    // - 既に別の理由で使えない口座（別系統の枠切れ・エラー・組織の拒否など）は止めない。一時停止で上書きすると、
+    //   エラーが期限で ready に戻ったり、系統別の判定が先に効いて止めが効かなかったりするため。数えるのは続ける。
+    // - 既にそれより長い一時停止があれば短くしない。
+    const skipReason = !otherUsable
+      ? 'no-other-account'
+      : accountManager.unavailableReason(account)
+        ? 'already-unavailable'
+        : ((account.rateLimitedUntil ?? 0) >= accountManager.now() + decision.holdSeconds * 1000 ? 'already-held' : null);
     if (mode === 'observe') {
-      logger?.(`${new Date().toISOString()} rate-limit-hold-would-cap ${fields} wouldHold=${otherUsable ? 'yes' : 'no-other-account'}`);
+      logger?.(`${new Date().toISOString()} rate-limit-hold-would-cap ${fields} wouldHold=${skipReason || 'yes'}`);
       return;
     }
-    if (!otherUsable) {
-      logger?.(`${new Date().toISOString()} rate-limit-hold-cap-skipped ${fields} reason=no-other-account`);
-      return;
-    }
-    // 既にもっと長い一時停止があれば短くしない。
-    if ((account.rateLimitedUntil ?? 0) >= accountManager.now() + decision.holdSeconds * 1000) {
-      logger?.(`${new Date().toISOString()} rate-limit-hold-cap-skipped ${fields} reason=already-held`);
+    if (skipReason) {
+      logger?.(`${new Date().toISOString()} rate-limit-hold-cap-skipped ${fields} reason=${skipReason}`);
       return;
     }
     accountManager.markRateLimited(account.id, decision.holdSeconds);

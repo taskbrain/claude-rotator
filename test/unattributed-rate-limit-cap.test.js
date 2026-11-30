@@ -127,6 +127,41 @@ describe('createUnattributedRateLimitTracker', () => {
     assert.equal(tracker.record({ id: 'acct' }, { session: 's2' })?.rule, 'A');
   });
 
+  it('drops 429s whose headers are older than 180 seconds at the time of the decision', () => {
+    const { clock, now } = fakeClock();
+    const tracker = createUnattributedRateLimitTracker({ now });
+    const snapshots = [];
+    for (const offset of [0, 1_000, 2_000, 179_000]) { clock.ms += offset - (snapshots.length ? snapshots.at(-1).offset : 0); snapshots.push({ offset, snapshot: tracker.snapshot(account) }); }
+    clock.ms += 2_000;
+    let decision = null;
+    for (const [index, item] of snapshots.entries()) decision = tracker.record(account, { session: `s${index % 2}`, snapshot: item.snapshot });
+    assert.equal(decision, null, '判定の時点で180秒を超えた見出しは数えない');
+  });
+
+  it('does not carry a 429 whose headers came before a decision into the next sequence', () => {
+    const { clock, now } = fakeClock();
+    const tracker = createUnattributedRateLimitTracker({ now });
+    const pending = tracker.snapshot(account);
+    for (const session of ['s1', 's2', 's1', 's2']) { clock.ms += 2_000; tracker.record(account, { session }); }
+    assert.equal(tracker.record(account, { session: 's1', snapshot: pending }), null);
+    for (const session of ['s2', 's1']) { clock.ms += 2_000; tracker.record(account, { session }); }
+    clock.ms += 2_000;
+    assert.equal(tracker.record(account, { session: 's2' }), null, '成立の後の3件だけでは成立しない');
+  });
+
+  it('forgets the state of accounts whose upstream changed or that were removed', () => {
+    const { clock, now } = fakeClock();
+    const tracker = createUnattributedRateLimitTracker({ now });
+    for (const session of ['s1', 's2', 's1']) { clock.ms += 2_000; tracker.record({ id: 'acct' }, { session }); }
+    tracker.retain(id => id !== 'acct');
+    clock.ms += 2_000;
+    assert.equal(tracker.record({ id: 'acct' }, { session: 's2' }), null);
+    const limiter = createReactiveConfirmLimiter({ now });
+    limiter.remember({ id: 'acct' }, 'token-a', 'failed');
+    limiter.retain(() => false);
+    assert.equal(limiter.blockReason({ id: 'acct' }, 'token-a'), null);
+  });
+
   it('counts at the header time, and drops a 429 whose headers came before a later success', () => {
     const { clock, now } = fakeClock();
     const tracker = createUnattributedRateLimitTracker({ now });
@@ -152,6 +187,7 @@ describe('parseRetryAfterSeconds / normalizeUnattributedRateLimitCap', () => {
     assert.equal(parseRetryAfterSeconds('Tue, 01 Dec 2026 00:00:20 GMT', now), 20);
     assert.equal(parseRetryAfterSeconds('soon', now), null);
     assert.equal(parseRetryAfterSeconds('1.5', now), null, '小数は日時として読まない');
+    assert.equal(parseRetryAfterSeconds('2026-01-01T00:00:00Z', now), null, 'HTTP 日時の形だけを受ける');
     assert.equal(parseRetryAfterSeconds(undefined, now), null);
   });
 

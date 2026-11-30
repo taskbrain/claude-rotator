@@ -56,8 +56,8 @@ export function parseRetryAfterSeconds(value, nowMs) {
   if (raw == null) return null;
   const text = String(raw).trim();
   if (/^\d+$/.test(text)) return Number.parseInt(text, 10);
-  // 秒の整数でなければ HTTP 日時だけを受ける（"1.5" のような値は日時として読まない）。
-  if (!/[A-Za-z]/.test(text)) return null;
+  // 秒の整数でなければ HTTP 日時（IMF-fixdate。例: Tue, 01 Dec 2026 00:00:20 GMT）だけを受ける。
+  if (!/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(text)) return null;
   const at = Date.parse(text);
   if (!Number.isFinite(at)) return null;
   return Math.max(0, Math.ceil((at - nowMs) / 1000));
@@ -80,7 +80,7 @@ export function createUnattributedRateLimitTracker({ now, limits = UNATTRIBUTED_
     return state;
   };
   return {
-    /** 429 の見出しを受け取った時点の印（時刻と、成功で進む世代）。照会を待ってから数えるときに使う。 */
+    /** 429 の見出しを受け取った時点の印（時刻と、成功と成立で進む世代）。照会を待ってから数えるときに使う。 */
     snapshot(account) {
       return { at: now(), epoch: stateOf(account.id).epoch };
     },
@@ -102,8 +102,11 @@ export function createUnattributedRateLimitTracker({ now, limits = UNATTRIBUTED_
       const at = snapshot ? snapshot.at : now();
       state.events.push({ at, session: session || 'none' });
       state.events.sort((left, right) => left.at - right.at);
+      // 窓は判定する今から数える（照会を待って遅れて数える 429 でも、180秒より古いものは入れない）。
+      const current = now();
+      state.events = state.events.filter(event => current - event.at <= limits.windowMs);
+      if (state.events.length === 0) return null;
       const latest = state.events[state.events.length - 1].at;
-      state.events = state.events.filter(event => latest - event.at <= limits.windowMs);
       const count = state.events.length;
       const sessions = new Set(state.events.map(event => event.session)).size;
       const spanMs = latest - state.events[0].at;
@@ -124,8 +127,14 @@ export function createUnattributedRateLimitTracker({ now, limits = UNATTRIBUTED_
           holdSeconds = Math.min(limits.holdCeilingSeconds, Math.max(base, state.lastHold.seconds * 2));
         }
       }
+      // 成立で数え直す。成立より前に見出しを受け取った 429 も、新しい並びに入れない。
       state.events = [];
+      state.epoch += 1;
       return { rule, count, sessions, spanSeconds: Math.round(spanMs / 1000), holdSeconds };
+    },
+    /** reload の後、残す口座の id だけを残す（上流の口座が替わった・消えた id は捨てる）。 */
+    retain(keep) {
+      for (const id of states.keys()) if (!keep(id)) states.delete(id);
     },
     /** 実際に止めた。解除の時刻を、次の倍の計算に使う。 */
     commitHold(account, holdSeconds) {
@@ -166,6 +175,11 @@ export function createReactiveConfirmLimiter({ now, limits = REACTIVE_CONFIRM_LI
       const recent = (starts.get(account.id) || []).filter(time => at - time < 3_600_000);
       starts.set(account.id, recent);
       return recent.length >= limits.perHour ? 'hourly-limit' : null;
+    },
+    /** reload の後、残す口座の id だけを残す。 */
+    retain(keep) {
+      for (const id of memory.keys()) if (!keep(id)) memory.delete(id);
+      for (const id of starts.keys()) if (!keep(id)) starts.delete(id);
     },
     /** 新しい照会を始めた。 */
     started(account) {
