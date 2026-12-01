@@ -697,7 +697,7 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 }
 ```
 
-`sessions` の鍵はセッション ID の SHA-256 の先頭12桁です。`a` は直前の送信先、迂回先、結び付け先の順で、最初に値があるアカウント ID です。`f` には `a` と異なる系統別のアカウントだけが入り、該当する系統がない場合は省略されます。`weeklyScoped` の各要素は `key`、`utilization`、`resetAt` を持ちます。資格情報と生のセッション ID は含みません。表示名が `@` を含むときは `name` が `null` になり、読み手はアカウント ID を表示名に使います。
+`sessions` の鍵はセッション ID の SHA-256 の先頭12桁です。`a` は直前の送信先、迂回先、結び付け先の順で、最初に値があるアカウント ID です。`f` には `a` と異なる系統別のアカウントだけが入り、該当する系統がない場合は省略されます。`weeklyScoped` の各要素は `key`、`utilization`、`resetAt` を持ちます。資格情報と生のセッション ID は含みません。表示名が `@` を含むときは `name` が `null` になり、読み手はアカウント ID を表示名に使います。アカウント ID は `accounts` の鍵および `currentAccount`、`a`、`f` にそのまま書かれるため、`claude-rotator login --id <id>` で指定したり設定ファイルに手書きしたりした ID に `@` が含まれる場合（メールアドレスなど）は、その値が写しに入ります。
 
 `generatedAt` は写しを作った時刻の epoch ミリ秒です。書き込みを無効にしたり書き先を替えたりしても前のファイルは残るため、読み手は `generatedAt` の古さで更新が止まったと判断できます。
 
@@ -2305,7 +2305,7 @@ An invalid path logs `affinity_view_file warning=invalid-path` and disables writ
 
 The JSON contains the schema version `v` (currently `1`), `generatedAt` (epoch milliseconds), `affinityMode`, `currentAccount`, `accounts`, and `sessions`. Accounts are keyed by ID and contain `name`, `status`, and `quota`. Quotas, when available, contain `unified7d`, `unified7dReset`, and a `weeklyScoped` array whose entries contain `key`, `utilization`, and `resetAt`. Sessions are keyed by the first 12 hex digits of the session ID's SHA-256. Each session's `a` is the first available account ID among the last account used, the detour account, and the binding. The optional `f` maps model families to account IDs that differ from `a`.
 
-The file contains no credentials or raw session IDs. When the display name contains `@`, `name` is `null` and readers use the account ID as the display name. Disabling writes or changing the destination leaves the previous file in place, so readers can use the age of `generatedAt` to detect when updates have stopped.
+The file contains no credentials or raw session IDs. When the display name contains `@`, `name` is `null` and readers use the account ID as the display name. Account IDs are written as-is as keys in `accounts` and in `currentAccount`, `a`, and `f`, so an ID containing `@`, such as an email address, appears in the file if you set it with `claude-rotator login --id <id>` or enter it by hand in the configuration file. Disabling writes or changing the destination leaves the previous file in place, so readers can use the age of `generatedAt` to detect when updates have stopped.
 
 #### Alerts for Re-Login and Other Problems (`alerts`)
 
