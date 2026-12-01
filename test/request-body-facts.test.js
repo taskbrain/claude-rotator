@@ -164,11 +164,17 @@ test('本文全体を返す bridge の関数は呼ぶたびに新しい木を返
 });
 
 async function listen(t, server) {
-  await once(server.listen(0, '127.0.0.1'), 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const { port } = server.address();
-  assert.notEqual(port, 37891);
-  return `http://127.0.0.1:${port}`;
+  const maxAttempts = 5;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    await once(server.listen(0, '127.0.0.1'), 'listening');
+    const { port } = server.address();
+    if (port !== 37891) {
+      t.after(() => new Promise(resolve => server.close(resolve)));
+      return `http://127.0.0.1:${port}`;
+    }
+    await new Promise(resolve => server.close(resolve));
+  }
+  assert.fail(`OS assigned port 37891 in all ${maxAttempts} attempts`);
 }
 
 test('セッション固定が on のプロキシでも要求本文を一度だけ解析する', async t => {
