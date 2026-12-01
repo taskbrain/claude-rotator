@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { boundWeeklyScopes, isValidQuotaWindow, scopeMatchesModelFamily } from './quota.js';
-import { isParsedUserTurnBoundary, requestBodyFacts } from './request-body-facts.js';
+import { isParsedUserTurnBoundary, isPlainBodyBuffer, requestBodyFacts } from './request-body-facts.js';
 
 const HOUR = 3_600_000;
 const MAX_AGE = 30 * 60_000;
@@ -373,9 +373,9 @@ export class AccountUrgency {
 }
 
 export function isUserTurnBoundary(body) {
-  if (Buffer.isBuffer(body)) return requestBodyFacts(body).userTurnBoundary;
   try {
-    const parsed = typeof body === 'string' ? JSON.parse(body.toString()) : body;
+    if (isPlainBodyBuffer(body)) return requestBodyFacts(body).userTurnBoundary;
+    const parsed = Buffer.isBuffer(body) || typeof body === 'string' ? JSON.parse(body.toString()) : body;
     return isParsedUserTurnBoundary(parsed);
   } catch { return false; }
 }

@@ -10,27 +10,11 @@
 // `sidHash()` が返す sha256 の先頭 12 桁だけとする。
 
 import { createHash } from 'node:crypto';
-import { requestBodyFacts, sessionIdFromParsedBody } from './request-body-facts.js';
+import { isPlainBodyBuffer, normalizeSessionKey, requestBodyFacts, sessionIdFromParsedBody } from './request-body-facts.js';
+
+export { MAX_SESSION_KEY_LENGTH, normalizeSessionKey } from './request-body-facts.js';
 
 export const SESSION_ID_HEADER = 'x-claude-code-session-id';
-export const MAX_SESSION_KEY_LENGTH = 128;
-
-// 制御文字・改行・空白・カンマ結合された重複ヘッダを鍵にしない。
-const SESSION_KEY_PATTERN = /^[A-Za-z0-9._:-]+$/;
-
-/**
- * セッション鍵を正規化する。
- * 受理しない値は `null` を返すだけで、要求を拒否も記録もしない。
- *
- * @param {unknown} raw ヘッダまたは本文から取り出した値。
- * @returns {string|null} 正規化された鍵。使えなければ `null`。
- */
-export function normalizeSessionKey(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_SESSION_KEY_LENGTH) return null;
-  return SESSION_KEY_PATTERN.test(trimmed) ? trimmed : null;
-}
 
 /**
  * ログに使う 48bit の指紋。
@@ -61,7 +45,8 @@ export function sidHash(key) {
 export function sessionKeyFrom(req, body) {
   const fromHeader = normalizeSessionKey(sessionHeaderValue(req));
   if (fromHeader) return fromHeader;
-  return normalizeSessionKey(sessionIdFromBody(body));
+  if (isPlainBodyBuffer(body)) return requestBodyFacts(body).sessionId;
+  return normalizeSessionKey(sessionIdFromParsedBody(parseBody(body)));
 }
 
 // 同名ヘッダが複数あれば鍵にしない。Node の http はそれをカンマで結合するので、
@@ -83,14 +68,28 @@ function sessionHeaderValue(req) {
   return typeof value === 'string' ? value : null;
 }
 
-function sessionIdFromBody(body) {
-  if (Buffer.isBuffer(body)) return requestBodyFacts(body).sessionId;
-  if (typeof body !== 'string') return sessionIdFromParsedBody(body);
-  let parsed;
+function parseBody(body) {
+  if (body === null || body === undefined) return null;
+  if (Buffer.isBuffer(body)) return parseJson(bufferText(body));
+  if (typeof body === 'string') return parseJson(body);
+  return typeof body === 'object' ? body : null;
+}
+
+// 文字列化できない Buffer の本文からは鍵を取り出せない。
+function bufferText(buffer) {
   try {
-    parsed = JSON.parse(body);
+    return buffer.toString('utf8');
   } catch {
     return null;
   }
-  return sessionIdFromParsedBody(parsed);
+}
+
+function parseJson(text) {
+  if (typeof text !== 'string') return null;
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
 }
