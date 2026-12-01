@@ -5,6 +5,7 @@ import {
   decideRecoveryWaitResponse, formatLogMeta, parseBridgeContract, quotaWaits,
   RECOVERY_WAIT_RETRY_AFTER_SECONDS, withoutRateLimitHeaders,
 } from './degrade-state.js';
+import { requestBodyFacts } from './request-body-facts.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
@@ -258,6 +259,10 @@ export function safeParseBody(body) {
 }
 
 export function safeParseModel(body) {
+  // 独自の toString を持つ Buffer は、従来どおりコピーしたバイト列から読む。
+  if (Buffer.isBuffer(body) && Object.getPrototypeOf(body) === Buffer.prototype && !Object.hasOwn(body, 'toString')) {
+    return requestBodyFacts(body).model;
+  }
   const model = safeParseBody(body)?.model;
   return typeof model === 'string' ? model : null;
 }
@@ -269,8 +274,7 @@ export function shouldRouteToOpenAiBridge(body, settings) {
     // 無効時は body を一切パースしない（無駄なパースを避ける早期 return）。
     return { route: false, model: null, reason: settings?.warning ? 'parse-error' : 'disabled' };
   }
-  const parsed = safeParseBody(body);
-  const model = typeof parsed?.model === 'string' ? parsed.model : null;
+  const model = safeParseModel(body);
   if (!model) return { route: false, model: null, reason: 'parse-error' };
   if (!settings.modelPattern.test(model)) return { route: false, model, reason: 'no-match' };
   return { route: true, model, reason: 'match' };

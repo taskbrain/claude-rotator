@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { boundWeeklyScopes, isValidQuotaWindow, scopeMatchesModelFamily } from './quota.js';
+import { isParsedUserTurnBoundary, requestBodyFacts } from './request-body-facts.js';
 
 const HOUR = 3_600_000;
 const MAX_AGE = 30 * 60_000;
@@ -371,15 +372,10 @@ export class AccountUrgency {
   }
 }
 
-// A tool-result continuation is part of the same turn. Unknown body shapes do
-// not authorize a proactive move. No body text is retained or logged.
 export function isUserTurnBoundary(body) {
+  if (Buffer.isBuffer(body)) return requestBodyFacts(body).userTurnBoundary;
   try {
-    const parsed = Buffer.isBuffer(body) || typeof body === 'string' ? JSON.parse(body.toString()) : body;
-    const last = parsed?.messages?.at(-1);
-    if (last?.role !== 'user') return false;
-    if (typeof last.content === 'string') return last.content.length > 0;
-    return Array.isArray(last.content) && last.content.length > 0
-      && last.content.every(block => ['text', 'image', 'document'].includes(block?.type));
+    const parsed = typeof body === 'string' ? JSON.parse(body.toString()) : body;
+    return isParsedUserTurnBoundary(parsed);
   } catch { return false; }
 }

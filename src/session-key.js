@@ -10,6 +10,7 @@
 // `sidHash()` が返す sha256 の先頭 12 桁だけとする。
 
 import { createHash } from 'node:crypto';
+import { requestBodyFacts, sessionIdFromParsedBody } from './request-body-facts.js';
 
 export const SESSION_ID_HEADER = 'x-claude-code-session-id';
 export const MAX_SESSION_KEY_LENGTH = 128;
@@ -54,8 +55,7 @@ export function sidHash(key) {
  *
  * @param {{headers?:object, rawHeaders?:string[]}|null} req 受信要求。
  * @param {Buffer|string|object|null} body 本文。`null` を渡せば本文を読まない
- *   （`observability.requestLog.sessionFromBody` が false のときの既定経路。
- *   要求本文は数百 KB〜数 MB あり、`JSON.parse` の追加1回が要求ごとの実コストになる）。
+ *   （`observability.requestLog.sessionFromBody` が false のときの既定経路）。
  * @returns {string|null} 正規化済みのセッション鍵。
  */
 export function sessionKeyFrom(req, body) {
@@ -84,37 +84,13 @@ function sessionHeaderValue(req) {
 }
 
 function sessionIdFromBody(body) {
-  const userId = parseBody(body)?.metadata?.user_id;
-  // `user_id` は JSON を文字列にしたもの。構造体で来た場合も読む。
-  const parsed = typeof userId === 'string' ? parseJson(userId) : userId;
-  const sessionId = parsed && typeof parsed === 'object' ? parsed.session_id : null;
-  return typeof sessionId === 'string' ? sessionId : null;
-}
-
-function parseBody(body) {
-  if (body === null || body === undefined) return null;
-  if (Buffer.isBuffer(body)) return parseJson(bufferText(body));
-  if (typeof body === 'string') return parseJson(body);
-  return typeof body === 'object' ? body : null;
-}
-
-// `Buffer#toString` は文字列長の上限（V8 で約 512MiB）を超える本文で
-// `ERR_STRING_TOO_LONG` を投げる。`JSON.parse` の失敗と同じく「鍵なし」へ倒し、
-// 要求の処理そのものは止めない。
-function bufferText(buffer) {
+  if (Buffer.isBuffer(body)) return requestBodyFacts(body).sessionId;
+  if (typeof body !== 'string') return sessionIdFromParsedBody(body);
+  let parsed;
   try {
-    return buffer.toString('utf8');
+    parsed = JSON.parse(body);
   } catch {
     return null;
   }
-}
-
-function parseJson(text) {
-  if (typeof text !== 'string') return null;
-  try {
-    const value = JSON.parse(text);
-    return value && typeof value === 'object' ? value : null;
-  } catch {
-    return null;
-  }
+  return sessionIdFromParsedBody(parsed);
 }
