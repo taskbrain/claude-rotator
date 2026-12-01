@@ -126,6 +126,43 @@ it('saves immediately when forwarding changes the current account', async t => {
   assert.equal(writes[1].accounts[1].usage.totalRequests, 1);
 });
 
+it('saves a new token stop masked by a scoped weekly stop after a single successful upstream response', async t => {
+  const resetAt = new Date(START_MS + 60_000).toISOString();
+  let upstreamRequests = 0;
+  const { ask, writes, tick, accountManager } = await setup(t, {
+    reply(count, _req, res) {
+      upstreamRequests++;
+      if (count !== 2) return false;
+      res.writeHead(200, {
+        'anthropic-ratelimit-tokens-limit': '1000',
+        'anthropic-ratelimit-tokens-remaining': '0',
+        'anthropic-ratelimit-tokens-reset': resetAt,
+      });
+      res.end(JSON.stringify({ usage: { input_tokens: 2, output_tokens: 1 } }));
+      return true;
+    },
+  });
+  accountManager.applyUsage('sample-a', {
+    scoped_weekly: [{ key: 'fable', utilization: 1, resets_at: resetAt }],
+  });
+  assert.equal((await ask()).status, 200);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].currentAccount, 'sample-a');
+  assert.equal(writes[0].accounts[0].status, 'exhausted');
+  assert.equal(writes[0].accounts[0].quota.tokensRemaining, null);
+
+  tick(1000);
+  assert.equal((await ask()).status, 200);
+  assert.equal(upstreamRequests, 2);
+  assert.equal(accountManager.getCurrentAccount()?.id, 'sample-a');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].savedAt, new Date(START_MS + 1000).toISOString());
+  assert.equal(writes[1].accounts[0].usage.totalRequests, 2);
+  const { quota } = writes[1].accounts[0];
+  assert.equal(quota.tokensRemaining, 0);
+  assert.equal(quota.resetsAt, resetAt);
+});
+
 for (const status of [403, 429]) {
   it(`saves a pinned request retried from ${status} to 200 without changing the current account`, async t => {
     const resetAt = START_MS + 3_600_000;
@@ -513,6 +550,53 @@ it('saves response accounting immediately after close without scheduling another
   assert.equal(writes.length, 2);
 });
 
+for (const [firstSignal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  it(`forces shutdown eight seconds after ${firstSignal} when flushing and closing hang`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const signals = new EventEmitter();
+    const steps = [];
+    const server = {
+      flushState() {
+        steps.push('flush');
+        return new Promise(() => {});
+      },
+      close() { steps.push('close'); },
+    };
+    const shutdown = waitForShutdown(server, { signals, exit: status => steps.push(status) });
+    signals.emit(firstSignal);
+    await new Promise(setImmediate);
+    assert.deepEqual(steps, ['flush']);
+    t.mock.timers.tick(5_000);
+    await new Promise(setImmediate);
+    assert.deepEqual(steps, ['flush', 'close']);
+    t.mock.timers.tick(2_999);
+    assert.deepEqual(steps, ['flush', 'close']);
+    t.mock.timers.tick(1);
+    assert.deepEqual(steps, ['flush', 'close', code]);
+    await shutdown;
+  });
+}
+
+it('keeps the total shutdown deadline active during cleanup after the server closes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const signals = new EventEmitter();
+  const exitCodes = [];
+  const server = { close(callback) { callback(); } };
+  const shutdown = waitForShutdown(server, {
+    signals, totalTimeoutMs: 150, exit: code => exitCodes.push(code),
+  });
+  const cleanup = Promise.withResolvers();
+  const finished = shutdown.then(() => cleanup.promise);
+  signals.emit('SIGTERM');
+  await shutdown;
+  t.mock.timers.tick(149);
+  assert.deepEqual(exitCodes, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(exitCodes, [143]);
+  cleanup.resolve();
+  await finished;
+});
+
 for (const [secondSignal, code, phase] of [['SIGINT', 130, 'flush'], ['SIGTERM', 143, 'close']]) {
   it(`forces shutdown on a second signal (${secondSignal}) while waiting for ${phase}`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -527,8 +611,9 @@ for (const [secondSignal, code, phase] of [['SIGINT', 130, 'flush'], ['SIGTERM',
       closeAllConnections() { steps.push('force-close'); },
     };
     const timeoutMs = 100;
+    const totalTimeoutMs = 150;
     const shutdown = waitForShutdown(server, {
-      signals, timeoutMs, exit: status => steps.push(status),
+      signals, timeoutMs, totalTimeoutMs, exit: status => steps.push(status),
     });
     signals.emit(secondSignal === 'SIGINT' ? 'SIGTERM' : 'SIGINT');
     await new Promise(setImmediate);
@@ -537,7 +622,7 @@ for (const [secondSignal, code, phase] of [['SIGINT', 130, 'flush'], ['SIGTERM',
     signals.emit(secondSignal);
     assert.deepEqual(steps, [...initial, code]);
     await shutdown;
-    t.mock.timers.tick(2 * timeoutMs);
+    t.mock.timers.tick(totalTimeoutMs);
     await new Promise(setImmediate);
     assert.deepEqual(steps, [...initial, code]);
     assert.equal(signals.listenerCount('SIGINT') + signals.listenerCount('SIGTERM'), 0);
