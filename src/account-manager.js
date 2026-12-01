@@ -105,6 +105,7 @@ export class AccountManager {
     this.rotationPolicy = normalizeRotationPolicy(rotationPolicy);
     this.eventHistoryEnabled = eventHistory === true;
     this.stateListener = null;
+    this.accountStopVersion = 0;
     this.events = [];
     this.quotaHeaderRejectRecordedAt = new Map();
     this.fiveHourWindowEnabled = true;
@@ -829,6 +830,7 @@ export class AccountManager {
     account.rateLimitedUntil = Math.min(MAX_DATE_TIMESTAMP_MS - 1, this.now() + retryAfterMs);
     account.temporaryUnavailableReason = { ...reason };
     account.status = 'throttled';
+    this.accountStopVersion += 1;
     this.recordEvent({
       at: new Date(this.now()).toISOString(),
       type: event.eventType || 'upstream-error',
@@ -864,6 +866,7 @@ export class AccountManager {
     if (cause) account.errorReason.cause = cause;
     account.errorReason.at = normalizeDetectedAt(details?.at)
       || new Date(this.now()).toISOString();
+    this.accountStopVersion += 1;
     this.recordEvent({
       at: new Date(this.now()).toISOString(),
       type: 'account-error',
@@ -1627,6 +1630,7 @@ export class AccountManager {
     const key = `${reason.type}:${reason.window || ''}:${reason.resetAt || ''}`;
     if (account.quotaExhaustionEventKey === key) return;
     account.quotaExhaustionEventKey = key;
+    this.accountStopVersion += 1;
     this.recordEvent({
       at: new Date(this.now()).toISOString(),
       type: 'quota-exhausted',

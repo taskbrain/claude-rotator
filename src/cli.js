@@ -682,23 +682,33 @@ export function ensureCredentialRevisions(config, {
   return changed;
 }
 
-function waitForShutdown(server) {
+export function waitForShutdown(server, {
+  signals = process,
+  exit = code => process.exit(code),
+  timeoutMs = DEFAULT_SHUTDOWN_GRACE_MS,
+} = {}) {
   return new Promise((resolve, reject) => {
-    let shuttingDown = false;
-    const shutdown = () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      shutdownServer(server).finally(() => {
-        process.removeListener('SIGINT', shutdown);
-        process.removeListener('SIGTERM', shutdown);
+    let controller;
+    const shutdown = code => {
+      if (controller) {
+        controller.abort();
+        exit(code);
+        return;
+      }
+      controller = new AbortController();
+      shutdownServer(server, { timeoutMs, signal: controller.signal }).finally(() => {
+        signals.removeListener('SIGINT', onInterrupt);
+        signals.removeListener('SIGTERM', onTerminate);
       }).then(resolve, reject);
     };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
+    const onInterrupt = () => shutdown(130);
+    const onTerminate = () => shutdown(143);
+    signals.on('SIGINT', onInterrupt);
+    signals.on('SIGTERM', onTerminate);
   });
 }
 
-export async function shutdownServer(server) {
+export async function shutdownServer(server, { timeoutMs = DEFAULT_SHUTDOWN_GRACE_MS, signal } = {}) {
   const flushState = async () => {
     try {
       await server.flushState?.();
@@ -706,27 +716,33 @@ export async function shutdownServer(server) {
       // 保存に失敗しても終了処理を続ける。
     }
   };
-  await flushState();
-  await closeServerWithDeadline(server);
-  await flushState();
+  await waitForShutdownStep(flushState, timeoutMs, signal);
+  await closeServerWithDeadline(server, timeoutMs, signal);
+  await waitForShutdownStep(flushState, timeoutMs, signal);
 }
 
-export function closeServerWithDeadline(server, timeoutMs = DEFAULT_SHUTDOWN_GRACE_MS) {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      server.closeAllConnections?.();
-      finish();
-    }, timeoutMs);
-
-    server.close(finish);
+export function closeServerWithDeadline(server, timeoutMs = DEFAULT_SHUTDOWN_GRACE_MS, signal) {
+  const close = () => new Promise(resolve => {
+    server.close(() => resolve());
     server.closeIdleConnections?.();
+  });
+  return waitForShutdownStep(close, timeoutMs, signal, () => server.closeAllConnections?.());
+}
+
+function waitForShutdownStep(run, timeoutMs, signal, onTimeout) {
+  if (signal?.aborted) return Promise.resolve();
+  const { promise: deadline, resolve: stop } = Promise.withResolvers();
+  signal?.addEventListener('abort', stop, { once: true });
+  const timer = setTimeout(() => {
+    onTimeout?.();
+    stop();
+  }, timeoutMs);
+  const work = Promise.resolve().then(() => {
+    if (!signal?.aborted) return run();
+  });
+  return Promise.race([work, deadline]).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
   });
 }
 

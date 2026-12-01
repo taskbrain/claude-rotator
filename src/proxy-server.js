@@ -404,7 +404,11 @@ export function createProxyServer({
   function scheduleAffinityPersist() {
     if (!stateWriter || !affinityPersistEnabled()) return;
     affinityDirty = true;
-    if (affinityPersistTimer || serverClosed) return;
+    if (serverClosed) {
+      persistState();
+      return;
+    }
+    if (affinityPersistTimer) return;
     affinityPersistTimer = setTimeout(() => {
       affinityPersistTimer = null;
       if (affinityDirty) persistState();
@@ -423,7 +427,7 @@ export function createProxyServer({
     statePersistTimer = setTimeout(() => {
       statePersistTimer = null;
       if (stateDirty) persistState();
-    }, delayMs);
+    }, Math.max(0, Math.min(delayMs, statePersistIntervalMs)));
     statePersistTimer.unref?.();
   }
   let persistTail = Promise.resolve();
@@ -443,10 +447,19 @@ export function createProxyServer({
     cancelStatePersistTimer();
     lastStatePersistAt = accountManager.now();
     const write = persistTail.then(() => stateWriter(snapshot));
-    persistTail = write.catch(error => {
+    const settled = write.catch(error => {
+      // 後続のスナップショットがあれば、失敗した書き込みの代わりになる。
+      if (persistTail === settled) {
+        affinityDirty = affinityPersistEnabled();
+        cancelAffinityPersistTimer();
+        cancelStatePersistTimer();
+        lastStatePersistAt = accountManager.now();
+        scheduleStatePersist(statePersistIntervalMs);
+      }
       logger?.(strict || accountManager.quotaRecoveryEnabled()
         ? 'quota_recovery result=persistence-failed' : `state persist failed: ${shortErrorMessage(error)}`);
     });
+    persistTail = settled;
     return strict ? write : persistTail;
   }
   async function flushState() {
@@ -847,6 +860,7 @@ export function createProxyServer({
     requestArrivalOrder.set(req, ++requestArrivalCount);
     // 外側の catch から読めるよう try の前に作る。forwardWithRotation が値を入れる。
     const proxyErrorContext = { account: null, sid: null };
+    let requestState;
     let finishStateRequest;
     // 上限を超えた要求より後に同じ接続で届いた要求（本文を読まない要求も含む）。
     if (arrivedAfterTooLarge(req)) {
@@ -1172,8 +1186,14 @@ export function createProxyServer({
       if (usagePollingEnabled(config) && !usageScheduler.hasAttempted()) {
         await usageScheduler.refreshNow();
       }
-      const currentAccountId = stateWriter ? accountManager.getCurrentAccount()?.id : undefined;
       if (stateWriter) {
+        requestState = {
+          currentAccountId: accountManager.getCurrentAccount()?.id,
+          accountStopVersion: accountManager.accountStopVersion,
+          selectedId: null,
+          immediate: false,
+          bindingChanged: false,
+        };
         const { promise, resolve } = Promise.withResolvers();
         pendingStateRequests.set(res, promise);
         finishStateRequest = resolve;
@@ -1214,16 +1234,9 @@ export function createProxyServer({
         observability: observabilitySettings,
         usageEventWriter,
         proxyErrorContext,
+        requestState,
         persistQuotaRecovery: () => persistState({ strict: true }),
       });
-      if (stateWriter) {
-        const delayMs = lastStatePersistAt + statePersistIntervalMs - accountManager.now();
-        if (res.statusCode >= 400 || currentAccountId !== accountManager.getCurrentAccount()?.id || delayMs <= 0) {
-          await persistState();
-        } else {
-          scheduleStatePersist(delayMs);
-        }
-      }
     } catch (error) {
       // 上限を超えた要求より後に同じ接続で届いた要求（それ自体が上限を超えたものを含む）。
       // 応答は接続とともに捨てられるので、何も返さない。
@@ -1248,8 +1261,20 @@ export function createProxyServer({
       }
     } finally {
       if (finishStateRequest) {
-        pendingStateRequests.delete(res);
-        finishStateRequest();
+        try {
+          const delayMs = lastStatePersistAt + statePersistIntervalMs - accountManager.now();
+          if (serverClosed || res.statusCode >= 400 || delayMs <= 0 || requestState.immediate
+            || requestState.accountStopVersion !== accountManager.accountStopVersion
+            || requestState.currentAccountId !== accountManager.getCurrentAccount()?.id
+            || (requestState.bindingChanged && affinityPersistEnabled())) {
+            await persistState();
+          } else {
+            scheduleStatePersist(delayMs);
+          }
+        } finally {
+          pendingStateRequests.delete(res);
+          finishStateRequest();
+        }
       }
     }
   });
@@ -2165,6 +2190,7 @@ function createSessionAffinityRequest({
   accountManager,
   affinity,
   settings,
+  requestState,
 }) {
   if (!affinity || !settings || settings.mode === 'off') return null;
   const key = sessionKeyFrom(req, body);
@@ -2186,6 +2212,13 @@ function createSessionAffinityRequest({
   };
   if (!state.pinned) return state;
 
+  const noteBinding = options => {
+    const binding = affinity.note(key, options);
+    if (requestState && (binding?.disposition === 'new' || binding?.disposition === 'switch')) {
+      requestState.bindingChanged = true;
+    }
+    return binding;
+  };
   state.recoveryAllowed = account => {
     const current = affinity.get(key, { modelFamily });
     if (!current || current.bound === account.id) return true;
@@ -2201,7 +2234,7 @@ function createSessionAffinityRequest({
     const reason = bound && bound.id !== account.id
       ? quotaRebindReason(bound, accountManager.switchThreshold, modelFamily, accountManager.now()) || 'cold_reassign'
       : null;
-    const reserved = affinity.note(key, { account: account.id, modelFamily, reason,
+    const reserved = noteBinding({ account: account.id, modelFamily, reason,
       ...(reason === 'common_exhausted' ? { evidence: commonQuotaEvidence(bound, accountManager.switchThreshold, accountManager.now()) } : {}) });
     if (!reserved || reserved.disposition === 'stale') return false;
     const alreadyHeld = state.gen !== null;
@@ -2352,7 +2385,7 @@ function createSessionAffinityRequest({
 
   if (urgencyPlan) accountManager.urgency.record('decisions', { ...urgencyPlan, actualAccountId: sendTo?.id ?? null });
   if (binding) {
-    const reserved = affinity.note(key, { account: binding.id, modelFamily, reason, evidence });
+    const reserved = noteBinding({ account: binding.id, modelFamily, reason, evidence });
     if (reserved) {
       state.gen = reserved.gen;
       state.aff = reserved.disposition;
@@ -2412,7 +2445,7 @@ function createSessionAffinityRequest({
     if (state.gen === null) return;
     // `aff` はこの要求が実際にどの口座へ行ったかを表す。
     if (account.id !== state.reservedId) state.aff = 'switch';
-    const confirmed = affinity.note(key, {
+    const confirmed = noteBinding({
       account: account.id,
       modelFamily,
       expectedGen: state.gen,
@@ -3234,6 +3267,7 @@ async function forwardWithRotation(options) {
   observability = DEFAULT_OBSERVABILITY,
   usageEventWriter = null,
   proxyErrorContext = null,
+  requestState = null,
   persistQuotaRecovery = null,
   allowQuotaRecovery = true,
   unattributedRateLimit = null,
@@ -3267,6 +3301,7 @@ async function forwardWithRotation(options) {
     accountManager,
     affinity: sessionAffinity,
     settings: sessionAffinitySettings,
+    requestState,
   });
   if (proxyErrorContext && affinityRequest?.sid) proxyErrorContext.sid = affinityRequest.sid;
   // sid 付与率の母数。ここを通る要求だけを数えるので、gpt-* 宛の要求
@@ -3385,10 +3420,12 @@ async function forwardWithRotation(options) {
         observability,
         usageEvents,
         proxyErrorContext,
+        requestState,
       })) return;
       sendUnavailableAccounts(res, accountManager, mapExhaustion, { req, logger, affinityLog: affinityRequest, modelFamily });
       return;
     }
+    noteSelectedAccount(requestState, account.id);
     if (proxyErrorContext) proxyErrorContext.account = account.id;
 
     // 猶予は「選択の直後・資格情報の解決の前」に置く。
@@ -3604,6 +3641,7 @@ async function forwardWithRotation(options) {
       requestEffort,
       observability,
       usageEvents,
+      requestState,
     });
     if (!accountManager.accounts.includes(account)) {
       finishStaleAccountResponse(res, result.passthroughResponse, mapExhaustion);
@@ -3662,6 +3700,7 @@ async function forwardWithRotation(options) {
         requestEffort,
         observability,
         usageEvents,
+        requestState,
       });
       if (!accountManager.accounts.includes(account)) {
         finishStaleAccountResponse(res, retryResult.passthroughResponse, mapExhaustion);
@@ -3751,9 +3790,18 @@ async function forwardWithRotation(options) {
       observability,
       usageEvents,
       proxyErrorContext,
+      requestState,
     })) return;
     sendUnavailableAccounts(res, accountManager, mapExhaustion, { req, logger, affinityLog: affinityRequest, modelFamily });
   }
+}
+
+function noteSelectedAccount(requestState, accountId) {
+  if (!requestState) return;
+  if (requestState.selectedId !== null && requestState.selectedId !== accountId) {
+    requestState.immediate = true;
+  }
+  requestState.selectedId = accountId;
 }
 
 function quotaRecoveryDeadline(headers, now, modelFamily, threshold, fableCompat = false) {
@@ -3814,12 +3862,13 @@ async function forwardQuotaRecovery({
   req, res, body, upstream, accountManager, secretStore, tokenRefresher, currentCredentialReader, currentProfileFetcher,
   allowLiveClaudeCodeCredentials, logger, upstreamIdleTimeoutMs, quotaShapeObserver, upstreamConnectTimeoutMs,
   upstreamConnectRetryDelayMs, modelFamily, requestEffort, observability, usageEvents, affinityRequest,
-  persistQuotaRecovery, exhaustionMapper = null, upstreamOverloadMapper = null,
+  persistQuotaRecovery, exhaustionMapper = null, upstreamOverloadMapper = null, requestState = null,
 }) {
   if (!accountManager.quotaRecoveryEnabled() || typeof persistQuotaRecovery !== 'function'
     || req.method !== 'POST' || new URL(req.url, 'http://local.invalid').pathname !== '/v1/messages') return false;
   const probe = accountManager.reserveQuotaRecovery(modelFamily, account => affinityRequest?.recoveryAllowed?.(account) !== false);
   if (!probe) return false;
+  noteSelectedAccount(requestState, probe.account.id);
   let result = 'unknown';
   let status = null;
   let notBefore = null;
@@ -3940,7 +3989,7 @@ async function forwardQuotaRecovery({
       passthroughErrors: true, allowReactiveQuotaConfirmation: false, allowQuotaRetry: false, allowAuthRefreshRetry: false,
       logger: null, upstreamIdleTimeoutMs, quotaShapeObserver, upstreamConnectTimeoutMs,
       upstreamConnectRetries: 0, upstreamConnectRetryDelayMs, requestEffort, observability, usageEvents,
-      exhaustionMapper, upstreamOverloadMapper,
+      exhaustionMapper, upstreamOverloadMapper, requestState,
       quotaRecoveryProbe: {
         modelFamily,
         isCurrent: validIdentity,
@@ -3996,6 +4045,7 @@ async function forwardCurrentUnavailableAccount({
   observability = DEFAULT_OBSERVABILITY,
   usageEvents = null,
   proxyErrorContext = null,
+  requestState = null,
 }) {
   // on must never turn an unknown/stale or >=97% candidate into a last-resort
   // send. The legacy fallback remains byte-for-byte available in off/shadow.
@@ -4013,6 +4063,7 @@ async function forwardCurrentUnavailableAccount({
   const account = accountManager.getFallbackAccount();
   if (!account) return false;
   if (accountManager.unavailableReason(account)?.type === 'oauth_organization_denied') return false;
+  noteSelectedAccount(requestState, account.id);
   if (proxyErrorContext) proxyErrorContext.account = account.id;
 
   let secret;
@@ -4086,6 +4137,7 @@ async function forwardCurrentUnavailableAccount({
     requestEffort,
     observability,
     usageEvents,
+    requestState,
   });
   return true;
 }
@@ -4559,6 +4611,7 @@ async function forwardOnceInner({
   // forwardOnce() が計測するときだけ渡る。null なら何も記録しない。
   usageEventState = null,
   quotaRecoveryProbe = null,
+  requestState = null,
   // 枠ヘッダの無い 429 の上限（createProxyServer の unattributedRateLimit）。2xx での数え直しは常に、
   // 429 を数えるのは countUnattributedRateLimit が真（論理要求の最初の送信）のときだけ。
   unattributedRateLimit = null,
@@ -4694,6 +4747,7 @@ async function forwardOnceInner({
       },
       onResponse(upstreamRes) {
         headersAtMs = Date.now();
+        if (requestState && upstreamRes.statusCode >= 400) requestState.immediate = true;
         quotaShapeObserver?.headers(account.id, upstreamRes.statusCode, upstreamRes.headers);
         const probeNow = quotaRecoveryProbe ? accountManager.quotaRecovery.referenceTime() : null;
         const probeObservation = quotaRecoveryProbe ? {
