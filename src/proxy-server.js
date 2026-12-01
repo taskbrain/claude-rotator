@@ -143,6 +143,7 @@ const REQUEST_PATH_LOCK_WAIT_EXPIRED = Symbol('request-path-lock-wait-expired');
 // 表そのものは persistState が走るたびに載るので、この時計は「要求の完了を待たない」
 // ための予備であり（長時間 SSE・reload 以外の掃除）、新しいファイルは作らない。
 const SESSION_AFFINITY_PERSIST_INTERVAL_MS = 5_000;
+const SESSION_VIEW_INTERVAL_MS = 3_000;
 const guardedUpstreamSockets = new WeakSet();
 
 export function createProxyServer({
@@ -178,6 +179,8 @@ export function createProxyServer({
   savedState = null,
   credentialChangedAccountIds = null,
   sessionAffinityPersistIntervalMs = SESSION_AFFINITY_PERSIST_INTERVAL_MS,
+  sessionViewWriter = null,
+  sessionViewIntervalMs = SESSION_VIEW_INTERVAL_MS,
   platform = process.platform,
   serviceGeneration = null,
   // 試験用の注入口。本番は既定（DEFAULT_REQUEST_BODY_DRAIN）のまま。
@@ -567,6 +570,73 @@ export function createProxyServer({
       accountManager,
       credentialChangedAccountIds,
     });
+  }
+
+  let sessionViewTimer = null;
+  let sessionViewClosed = false;
+  let sessionViewWriting = false;
+  let sessionViewWriteFailed = false;
+
+  function stopSessionViewTimer() {
+    if (sessionViewTimer === null) return;
+    clearInterval(sessionViewTimer);
+    sessionViewTimer = null;
+  }
+
+  function configureSessionView() {
+    const { viewFile } = sessionAffinitySettings;
+    if (viewFile === null && config.sessionAffinity?.viewFile != null) {
+      logger?.('affinity_view_file warning=invalid-path');
+    }
+    if (sessionViewClosed || !sessionViewWriter || !sessionAffinity || viewFile === null) {
+      stopSessionViewTimer();
+    } else if (sessionViewTimer === null) {
+      sessionViewTimer = setInterval(writeSessionView, sessionViewIntervalMs);
+      sessionViewTimer.unref?.();
+    }
+  }
+
+  async function writeSessionView() {
+    if (sessionViewWriting) return;
+    sessionViewWriting = true;
+    let failed = false;
+    try {
+      const { mode, viewFile } = sessionAffinitySettings;
+      const generatedAt = accountManager.now();
+      const status = accountManager.getStatus();
+      const accounts = Object.fromEntries((status.accounts || []).map(({ id, name, status, quota }) => [id, {
+        name: name ?? null,
+        status: status ?? null,
+        quota: quota == null ? null : {
+          unified7d: quota.unified7d ?? null,
+          unified7dReset: quota.unified7dReset ?? null,
+          weeklyScoped: (quota.weeklyScoped ?? []).map(limit => ({
+            key: limit.key ?? null,
+            utilization: limit.utilization ?? null,
+            resetAt: limit.resetAt ?? null,
+          })),
+        },
+      }]));
+      const sessions = Object.fromEntries(sessionAffinity.viewEntries({ now: generatedAt })
+        .map(({ k, ...view }) => [k, view]));
+      await sessionViewWriter(viewFile, {
+        v: 1,
+        generatedAt,
+        affinityMode: mode,
+        currentAccount: status.currentAccount ?? null,
+        accounts,
+        sessions,
+      });
+    } catch {
+      failed = true;
+    } finally {
+      sessionViewWriting = false;
+    }
+    if (failed === sessionViewWriteFailed) return;
+    sessionViewWriteFailed = failed;
+    try {
+      logger?.(`session_view_file result=${failed ? 'write-failed' : 'recovered'}`);
+    } catch {}
   }
 
   // status JSON へ足す `sessionAffinity` 節。組み立てはこの1箇所だけで行い、
@@ -995,6 +1065,7 @@ export function createProxyServer({
             switchThreshold: accountManager.switchThreshold,
             logger,
           });
+          configureSessionView();
         }
         if (reloadAccountUrgency) config.accountUrgency = await reloadAccountUrgency();
         configureUrgency();
@@ -1200,6 +1271,11 @@ export function createProxyServer({
 
   usageScheduler.start(server);
   server.on('close', cancelAffinityPersistTimer);
+  server.on('close', () => {
+    sessionViewClosed = true;
+    stopSessionViewTimer();
+  });
+  configureSessionView();
   return server;
 }
 

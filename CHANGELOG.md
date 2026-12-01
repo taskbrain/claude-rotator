@@ -1,5 +1,9 @@
 # リリースノート
 
+## 未リリース
+
+- `sessionAffinity.viewFile` を指定すると、statusline などが読めるように、各セッションの送り先と全アカウントの枠を常駐 server が3秒ごとに1つの JSON ファイルへ書きます。既定では書きません。
+
 ## v0.5.1 — 2026-10-25
 
 比較対象: [v0.5.0 以降の変更](https://github.com/taskbrain/claude-rotator/compare/v0.5.0...v0.5.1)。`codex-rotator` の守りを足し、ログインの期限の知らせを改めた版です。

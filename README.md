@@ -652,6 +652,7 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 | `sessionAffinity.warmTtlMs` | `3600000`（1時間） | 最後のリクエストからこの時間以内のセッションを「キャッシュがまだ生きている」とみなします。`60000`〜`21600000` に丸めます。この時間を過ぎたセッションは、アカウントの割り当てを決めるときの重みから外れ、`drainStartUtilization` の対象になります |
 | `sessionAffinity.drainStartUtilization` | `0.85` | キャッシュが失効したセッションを、空いているアカウントへ移し始める使用率。`0`〜`1` に丸めます（**`1` を指定するとこの動作を行いません**）。移すキャッシュがもう無いセッションだけが対象で、キャッシュが生きているセッションはこの設定では動きません |
 | `sessionAffinity.persist` | `true` | `false` にするとメモリ上だけで保持し、`runtime-state.json` へは書きません |
+| `sessionAffinity.viewFile` | `null` | セッションの表示用 JSON を書く絶対パス。省略すると書きません |
 
 数値キーは、数値でない値や有限でない値を書くと既定値に戻り、値域を外れた値は上限・下限へ丸めます（エラーにはなりません）。`persist` は真偽値の `false` だけを「無効」と読み、それ以外の型は既定の `true` になります。セクション自体が object でない場合も、すべて既定値として扱います。
 
@@ -675,6 +676,28 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 **表は単一プロセス前提です。** 1つの `runtime-state.json` を複数の claude-rotator プロセスで共有する構成は**非対応**です（最後に書いたプロセスの表だけが残ります）。1台につき常駐 server 1つで使ってください。
 
 **`runtime-state.json` の書き込み方式の変更は `mode` に連動しません。** 本機能の追加にあわせて、`runtime-state.json` は「一時ファイルへ書く → `fsync` → `rename` → 親ディレクトリを `sync`」（パーミッションは `0600`）の順で保存するようになりました。電源断やカーネルパニックで直前の保存がまるごと失われることを防ぐためで、**同じ書き込み経路を共有するアカウント台帳の保存も同時に耐久化されます。** この結線は `mode` の値を見ないため、**`mode` を `"off"` に戻しても、`POST /internal/reload` を呼んでも残ります**（切戻しで消える変更ではありません）。書き込む内容は変わらないので `runtime-state.json` の中身は現行と同一で、`fsync` が2回増える分だけ1回の保存にかかる時間が延びます。
+
+#### セッションの表示用ファイル（`sessionAffinity.viewFile`）
+
+`GET /internal/session/<sid>?family=fable` は、12桁のセッション指紋を指定して、そのセッションのアカウントと枠を読み取る口です。statusline などが常駐 server に問い合わせずに読むには、`sessionAffinity.viewFile` に `/absolute/path/to/session-view.json` のような絶対パスを指定します。`mode` が `observe` または `on` の間、保持中の全セッションと全アカウントの枠を3秒固定の周期で1つの JSON ファイルに書きます。既定の `null` や `mode: "off"` では書きません。設定は起動と `POST /internal/reload` で読み直します。
+
+```json
+{
+  "v": 1,
+  "generatedAt": 1700000000000,
+  "affinityMode": "on",
+  "currentAccount": "acct-a",
+  "accounts": {
+    "acct-a": { "name": "A", "status": "active", "quota": { "unified7d": 0.38, "unified7dReset": 1700000000000, "weeklyScoped": [] } },
+    "acct-b": { "name": "B", "status": "active", "quota": null }
+  },
+  "sessions": { "0123456789ab": { "a": "acct-a", "f": { "fable": "acct-b" } } }
+}
+```
+
+`sessions` の鍵はセッション ID の SHA-256 の先頭12桁です。`a` は直前の送信先、迂回先、結び付け先の順で、最初に値があるアカウント ID です。`f` には `a` と異なる系統別のアカウントだけが入り、該当する系統がない場合は省略されます。`weeklyScoped` の各要素は `key`、`utilization`、`resetAt` を持ちます。資格情報と生のセッション ID は含みません。`name` には登録された表示名が入るため、表示名にメールアドレスを使っている場合はその値が入ります。
+
+`generatedAt` は写しを作った時刻の epoch ミリ秒です。読み手はこの時刻が古くなったら、常駐 server の停止などで更新が途切れたと判断できます。
 
 ### 再ログインなどの知らせ（`alerts`）
 
@@ -2247,6 +2270,7 @@ Configuration keys (the whole section may be omitted):
 | `sessionAffinity.warmTtlMs` | `3600000` (1 hour) | A session whose last request is within this window is treated as still holding an upstream cache. Clamped to `60000`–`21600000`. Past it, the session stops counting towards the weight of its account when a new assignment is ranked, and becomes eligible for `drainStartUtilization` |
 | `sessionAffinity.drainStartUtilization` | `0.85` | The usage ratio at which a session whose cache has expired is moved to a freer account. Clamped to `0`–`1` (**`1` turns this off**). Only sessions with no cache left to lose are moved; a session that still holds a cache is never moved by this setting |
 | `sessionAffinity.persist` | `true` | With `false` the table is kept in memory only and never written to `runtime-state.json` |
+| `sessionAffinity.viewFile` | `null` | Absolute path to the session display JSON file. Omit it to disable writing |
 
 A numeric key that is not a finite number falls back to its default, and a value outside the range is clamped rather than rejected (neither is an error). `persist` reads only the boolean `false` as "off"; any other type leaves the default `true`. A section that is not an object falls back to every default as well.
 
@@ -2270,6 +2294,14 @@ The three values of `mode`:
 **The table assumes a single process.** Sharing one `runtime-state.json` between several claude-rotator processes is **not supported** (only the table of whichever process wrote last survives). Run one resident server per machine.
 
 **The change to how `runtime-state.json` is written does not follow `mode`.** Alongside this feature, `runtime-state.json` is now saved as "write a temporary file → `fsync` → `rename` → `sync` the parent directory" (with `0600` permissions), so a power loss or a kernel panic can no longer lose the previous save wholesale. **The account ledger shares the same writer, so it becomes durable at the same time.** That wiring never looks at `mode`, so **it stays in place after you set `mode` back to `"off"` and after `POST /internal/reload`** — it is not one of the changes a rollback removes. What is written is unchanged, so the contents of `runtime-state.json` stay identical to today; each save just costs two more `fsync` calls.
+
+##### Session display file (`sessionAffinity.viewFile`)
+
+`GET /internal/session/<sid>?family=fable` reads the account and quota for a session by its 12-character fingerprint. To let a statusline read this information without contacting the server, set `sessionAffinity.viewFile` to an absolute path such as `/absolute/path/to/session-view.json`. While `mode` is `observe` or `on`, the server writes all retained sessions and account quotas to one JSON file on a fixed three-second interval. The default `null` and `mode: "off"` disable writing. The server reads the setting at startup and on `POST /internal/reload`.
+
+The JSON contains the schema version `v` (currently `1`), `generatedAt` (epoch milliseconds), `affinityMode`, `currentAccount`, `accounts`, and `sessions`. Accounts are keyed by ID and contain `name`, `status`, and `quota`. Quotas, when available, contain `unified7d`, `unified7dReset`, and a `weeklyScoped` array whose entries contain `key`, `utilization`, and `resetAt`. Sessions are keyed by the first 12 hex digits of the session ID's SHA-256. Each session's `a` is the first available account ID among the last account used, the detour account, and the binding. The optional `f` maps model families to account IDs that differ from `a`.
+
+The file contains no credentials or raw session IDs. The `name` field carries the registered display name, which can be an email address. Readers can use the age of `generatedAt` to detect when updates have stopped, for example when the server has shut down.
 
 #### Alerts for Re-Login and Other Problems (`alerts`)
 
