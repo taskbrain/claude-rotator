@@ -683,13 +683,32 @@ export function ensureCredentialRevisions(config, {
 }
 
 function waitForShutdown(server) {
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
+    let shuttingDown = false;
     const shutdown = () => {
-      closeServerWithDeadline(server).then(resolve);
+      if (shuttingDown) return;
+      shuttingDown = true;
+      shutdownServer(server).finally(() => {
+        process.removeListener('SIGINT', shutdown);
+        process.removeListener('SIGTERM', shutdown);
+      }).then(resolve, reject);
     };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
   });
+}
+
+export async function shutdownServer(server) {
+  const flushState = async () => {
+    try {
+      await server.flushState?.();
+    } catch {
+      // 保存に失敗しても終了処理を続ける。
+    }
+  };
+  await flushState();
+  await closeServerWithDeadline(server);
+  await flushState();
 }
 
 export function closeServerWithDeadline(server, timeoutMs = DEFAULT_SHUTDOWN_GRACE_MS) {

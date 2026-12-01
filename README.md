@@ -675,6 +675,7 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 **表は単一プロセス前提です。** 1つの `runtime-state.json` を複数の claude-rotator プロセスで共有する構成は**非対応**です（最後に書いたプロセスの表だけが残ります）。1台につき常駐 server 1つで使ってください。
 
 **`runtime-state.json` の書き込み方式の変更は `mode` に連動しません。** 本機能の追加にあわせて、`runtime-state.json` は「一時ファイルへ書く → `fsync` → `rename` → 親ディレクトリを `sync`」（パーミッションは `0600`）の順で保存するようになりました。電源断やカーネルパニックで直前の保存がまるごと失われることを防ぐためで、**同じ書き込み経路を共有するアカウント台帳の保存も同時に耐久化されます。** この結線は `mode` の値を見ないため、**`mode` を `"off"` に戻しても、`POST /internal/reload` を呼んでも残ります**（切戻しで消える変更ではありません）。書き込む内容は変わらないので `runtime-state.json` の中身は現行と同一で、`fsync` が2回増える分だけ1回の保存にかかる時間が延びます。
+要求完了による保存は多くても5秒に1回にまとめます。エラー応答、現在の口座の切り替え、明示的な保存操作ではすぐに書き込みます。終了の合図（`SIGINT`・`SIGTERM`）を受けると、保留中の変化を書き切ってから終了します。異常終了では最後の最大5秒分の変化が失われることがありますが、ファイルには最後に置き換えた完全な状態が残ります。
 
 ### 再ログインなどの知らせ（`alerts`）
 
@@ -2270,6 +2271,7 @@ The three values of `mode`:
 **The table assumes a single process.** Sharing one `runtime-state.json` between several claude-rotator processes is **not supported** (only the table of whichever process wrote last survives). Run one resident server per machine.
 
 **The change to how `runtime-state.json` is written does not follow `mode`.** Alongside this feature, `runtime-state.json` is now saved as "write a temporary file → `fsync` → `rename` → `sync` the parent directory" (with `0600` permissions), so a power loss or a kernel panic can no longer lose the previous save wholesale. **The account ledger shares the same writer, so it becomes durable at the same time.** That wiring never looks at `mode`, so **it stays in place after you set `mode` back to `"off"` and after `POST /internal/reload`** — it is not one of the changes a rollback removes. What is written is unchanged, so the contents of `runtime-state.json` stay identical to today; each save just costs two more `fsync` calls.
+Saves triggered by completed requests are batched to at most once every five seconds. Error responses, changes to the current account, and explicit save operations are saved immediately. On `SIGINT` or `SIGTERM`, the proxy saves pending changes before exiting. An abrupt exit can lose up to the last five seconds of changes, while the file retains the last complete state written into place.
 
 #### Alerts for Re-Login and Other Problems (`alerts`)
 

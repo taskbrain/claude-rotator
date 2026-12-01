@@ -1,0 +1,297 @@
+import { it } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { AccountManager } from '../src/account-manager.js';
+import { shutdownServer } from '../src/cli.js';
+import { writeJsonFileDurable } from '../src/json-file.js';
+import { createProxyServer } from '../src/proxy-server.js';
+import { MemorySecretStore } from '../src/secret-store.js';
+import { close, listen, requestJson } from './helpers/mapping-proxy.js';
+
+const START_MS = Date.parse('2026-01-01T00:00:00Z');
+const INTERVAL_MS = 5_000;
+
+async function setup(t, { writeState, affinityInterval, beforeReply } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START_MS });
+  let requestCount = 0;
+  const upstream = await listen(http.createServer(async (req, res) => {
+    const count = ++requestCount;
+    await beforeReply?.(count);
+    res.writeHead(req.url === '/error' ? 400 : 200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ usage: { input_tokens: count, output_tokens: 1 } }));
+  }));
+  t.after(() => close(upstream.server));
+  assert.notEqual(new URL(upstream.url).port, '37891');
+  const accounts = ['sample-a', 'sample-b'].map(id => ({ id, type: 'apikey' }));
+  const accountManager = new AccountManager({ accounts, now: () => Date.now() });
+  const secretStore = new MemorySecretStore();
+  for (const { id } of accounts) await secretStore.set(id, { apiKey: randomUUID() });
+  const writes = [];
+  const proxy = await listen(createProxyServer({
+    accountManager,
+    secretStore,
+    allowLiveClaudeCodeCredentials: false,
+    currentCredentialReader: async () => null,
+    config: {
+      upstream: upstream.url,
+      usagePolling: { enabled: false },
+      sessionAffinity: { mode: affinityInterval === undefined ? 'off' : 'on' },
+    },
+    stateWriter: async snapshot => {
+      writes.push(snapshot);
+      await writeState?.(writes.length);
+    },
+    sessionAffinityPersistIntervalMs: affinityInterval,
+  }));
+  t.after(() => close(proxy.server));
+  assert.notEqual(new URL(proxy.url).port, '37891');
+
+  function ask({ path = '/v1/messages', session } = {}) {
+    return requestJson(`${proxy.url}${path}`, {
+      method: 'POST',
+      headers: session ? { 'x-claude-code-session-id': session } : {},
+      body: JSON.stringify({ model: 'sonnet' }),
+    });
+  }
+
+  return { ...proxy, accountManager, ask, writes, tick: ms => t.mock.timers.tick(ms) };
+}
+
+it('saves once immediately and once at the end of the interval with the latest usage', async t => {
+  const { ask, writes, tick } = await setup(t);
+  for (let index = 0; index < 5; index++) {
+    if (index > 0) tick(1000);
+    assert.equal((await ask()).status, 200);
+    assert.equal(writes.length, 1);
+  }
+
+  tick(999);
+  await Promise.resolve();
+  assert.equal(writes.length, 1);
+  tick(1);
+  await Promise.resolve();
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].savedAt, new Date(START_MS + INTERVAL_MS).toISOString());
+  const { usage } = writes[1].accounts[0];
+  assert.equal(usage.totalRequests, 5);
+  assert.equal(usage.totalInputTokens, 15);
+  assert.equal(usage.lastUsed, new Date(START_MS + 4_000).toISOString());
+});
+
+it('saves a single successful request immediately after an idle interval', async t => {
+  const { ask, writes, tick } = await setup(t);
+  assert.equal((await ask()).status, 200);
+  tick(INTERVAL_MS);
+  assert.equal((await ask()).status, 200);
+  assert.deepEqual(writes.map(state => state.accounts[0].usage.totalRequests), [1, 2]);
+});
+
+it('saves an error response immediately within the interval', async t => {
+  const { ask, writes, tick } = await setup(t);
+  assert.equal((await ask()).status, 200);
+  tick(1000);
+  assert.equal((await ask({ path: '/error' })).status, 400);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].savedAt, new Date(START_MS + 1000).toISOString());
+});
+
+it('saves immediately when forwarding changes the current account', async t => {
+  const { ask, writes, tick, accountManager } = await setup(t);
+  assert.equal((await ask()).status, 200);
+  tick(1000);
+  accountManager.updateQuota('sample-b', {
+    'anthropic-ratelimit-unified-7d-utilization': '0.25',
+    'anthropic-ratelimit-unified-7d-reset': String((START_MS + 86_400_000) / 1000),
+  });
+  accountManager.markError('sample-a');
+  assert.equal(accountManager.getCurrentAccount()?.id, 'sample-a');
+  assert.equal((await ask()).status, 200);
+  assert.deepEqual(writes.map(state => state.currentAccount), ['sample-a', 'sample-b']);
+  assert.equal(writes[1].accounts[1].usage.totalRequests, 1);
+});
+
+it('cancels a scheduled save when an internal switch persists the state', async t => {
+  const { ask, writes, tick, url } = await setup(t);
+  assert.equal((await ask()).status, 200);
+  assert.equal((await ask()).status, 200);
+  assert.equal(writes.length, 1);
+
+  const response = await requestJson(`${url}/internal/switch`, {
+    method: 'POST', body: JSON.stringify({ account: 'sample-b' }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].currentAccount, 'sample-b');
+  assert.equal(writes[1].accounts[0].usage.totalRequests, 2);
+  tick(INTERVAL_MS);
+  await Promise.resolve();
+  assert.equal(writes.length, 2);
+});
+
+for (const affinityInterval of [2_000, 8_000]) {
+  it(`saves both changes once when timers overlap with a ${affinityInterval} ms affinity interval`, async t => {
+    const { ask, writes, tick } = await setup(t, { affinityInterval });
+    assert.equal((await ask({ session: randomUUID() })).status, 200);
+    assert.equal((await ask({ session: randomUUID() })).status, 200);
+    assert.equal(writes.length, 1);
+    tick(Math.min(affinityInterval, INTERVAL_MS));
+    await Promise.resolve();
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].sessionAffinity.entries.length, 2);
+    assert.equal(writes[1].accounts.reduce((total, account) => total + account.usage.totalRequests, 0), 2);
+    tick(Math.max(affinityInterval, INTERVAL_MS));
+    await Promise.resolve();
+    assert.equal(writes.length, 2);
+  });
+}
+
+it('flushes pending changes once and waits for a write already in progress', { timeout: 5000 }, async t => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const { ask, writes, server } = await setup(t, {
+    async writeState(count) {
+      if (count !== 2) return;
+      started.resolve();
+      await release.promise;
+    },
+  });
+  assert.equal((await ask()).status, 200);
+  assert.equal((await ask()).status, 200);
+  assert.equal(writes.length, 1);
+
+  let completed = 0;
+  const first = server.flushState().then(() => { completed++; });
+  await started.promise;
+  const second = server.flushState().then(() => { completed++; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(completed, 0);
+  release.resolve();
+  await Promise.all([first, second]);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].accounts[0].usage.totalRequests, 2);
+});
+
+it('flushState does not write when clean or reject on a write failure', async t => {
+  const { ask, writes, server } = await setup(t, {
+    async writeState(count) {
+      if (count === 2) throw new Error('state write failed');
+    },
+  });
+  await server.flushState();
+  assert.equal(writes.length, 0);
+  assert.equal((await ask()).status, 200);
+  assert.equal((await ask()).status, 200);
+  assert.equal(writes.length, 1);
+  await server.flushState();
+  assert.equal(writes.length, 2);
+  await server.flushState();
+  assert.equal(writes.length, 2);
+});
+
+it('stops the scheduled write on close and keeps the pending changes available to flush', async t => {
+  const { ask, writes, server, tick } = await setup(t);
+  assert.equal((await ask()).status, 200);
+  assert.equal((await ask()).status, 200);
+  assert.equal(writes.length, 1);
+  await close(server);
+  tick(INTERVAL_MS);
+  await Promise.resolve();
+  assert.equal(writes.length, 1);
+  await server.flushState();
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].accounts[0].usage.totalRequests, 2);
+});
+
+it('flushes before closing and again after an active request finishes during shutdown', { timeout: 5000 }, async t => {
+  const upstreamStarted = Promise.withResolvers();
+  const finishResponse = Promise.withResolvers();
+  const closeStarted = Promise.withResolvers();
+  const flushStarted = Promise.withResolvers();
+  const finishFlush = Promise.withResolvers();
+  t.after(() => {
+    finishResponse.resolve();
+    finishFlush.resolve();
+  });
+  const { ask, writes, server, tick } = await setup(t, {
+    async beforeReply(count) {
+      if (count !== 3) return;
+      upstreamStarted.resolve();
+      await finishResponse.promise;
+    },
+    async writeState(count) {
+      if (count !== 2) return;
+      flushStarted.resolve();
+      await finishFlush.promise;
+    },
+  });
+  const closeProxy = server.close;
+  t.mock.method(server, 'close', function (callback) {
+    const result = closeProxy.call(this, callback);
+    closeStarted.resolve();
+    return result;
+  });
+  assert.equal((await ask()).status, 200);
+  assert.equal((await ask()).status, 200);
+  assert.equal(writes.length, 1);
+  const pendingRequest = ask();
+  await upstreamStarted.promise;
+
+  const shutdown = shutdownServer(server);
+  await flushStarted.promise;
+  assert.equal(server.listening, true);
+  assert.equal(writes[1].accounts[0].usage.totalRequests, 2);
+  finishFlush.resolve();
+  await closeStarted.promise;
+  finishResponse.resolve();
+  assert.equal((await pendingRequest).status, 200);
+  await shutdown;
+  assert.equal(server.listening, false);
+  assert.equal(writes.length, 3);
+  assert.equal(writes[2].accounts[0].usage.totalRequests, 3);
+  tick(INTERVAL_MS);
+  await Promise.resolve();
+  assert.equal(writes.length, 3);
+});
+
+it('closes even if flushing fails or is unavailable', async () => {
+  const steps = [];
+  const server = {
+    close(callback) {
+      steps.push('close');
+      callback();
+    },
+  };
+  await shutdownServer(server);
+  assert.deepEqual(steps, ['close']);
+  await shutdownServer({
+    ...server,
+    async flushState() {
+      steps.push('flush');
+      throw new Error('state write failed');
+    },
+  });
+  assert.deepEqual(steps.slice(1), ['flush', 'close', 'flush']);
+});
+
+it('leaves the previous complete file and removes the temporary file when rename fails', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rotator-state-persist-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'runtime-state.json');
+  await writeJsonFileDurable(path, { version: 1, currentAccount: 'sample-a' });
+  const previous = await readFile(path, 'utf8');
+  await assert.rejects(
+    writeJsonFileDurable(path, { version: 1, currentAccount: 'sample-b' }, 0o600, {
+      async rename() { throw new Error('rename failed'); },
+    }),
+    /rename failed/,
+  );
+  assert.equal(await readFile(path, 'utf8'), previous);
+  assert.deepEqual(await readdir(dir), ['runtime-state.json']);
+});

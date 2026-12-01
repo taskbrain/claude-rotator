@@ -143,6 +143,7 @@ const REQUEST_PATH_LOCK_WAIT_EXPIRED = Symbol('request-path-lock-wait-expired');
 // 表そのものは persistState が走るたびに載るので、この時計は「要求の完了を待たない」
 // ための予備であり（長時間 SSE・reload 以外の掃除）、新しいファイルは作らない。
 const SESSION_AFFINITY_PERSIST_INTERVAL_MS = 5_000;
+const STATE_PERSIST_INTERVAL_MS = 5_000;
 const guardedUpstreamSockets = new WeakSet();
 
 export function createProxyServer({
@@ -178,6 +179,7 @@ export function createProxyServer({
   savedState = null,
   credentialChangedAccountIds = null,
   sessionAffinityPersistIntervalMs = SESSION_AFFINITY_PERSIST_INTERVAL_MS,
+  statePersistIntervalMs = STATE_PERSIST_INTERVAL_MS,
   platform = process.platform,
   serviceGeneration = null,
   // 試験用の注入口。本番は既定（DEFAULT_REQUEST_BODY_DRAIN）のまま。
@@ -379,6 +381,12 @@ export function createProxyServer({
   // 立ち、`lastSeen` の更新では立たない。persistState が走れば下ろす。
   let affinityDirty = false;
   let affinityPersistTimer = null;
+  let stateDirty = false;
+  let statePersistTimer = null;
+  let lastStatePersistAt = -Infinity;
+  let serverClosed = false;
+  // 応答を送り終えた後も、解凍と使用量の集計が続くことがある。
+  const pendingStateRequests = new Map();
   // sid 付与率の母数。要求単位で数える——鍵を抽出できた要求 ÷ この proxy が
   // 転送した要求である。表の `summary()` はセッション単位の集計しか持たないので
   // 要求の数はここで数える。表を作り直すたびに 0 から数え直す。
@@ -396,13 +404,27 @@ export function createProxyServer({
   function scheduleAffinityPersist() {
     if (!stateWriter || !affinityPersistEnabled()) return;
     affinityDirty = true;
-    if (affinityPersistTimer) return;
+    if (affinityPersistTimer || serverClosed) return;
     affinityPersistTimer = setTimeout(() => {
       affinityPersistTimer = null;
       if (affinityDirty) persistState();
     }, sessionAffinityPersistIntervalMs);
     // 保存の予約でプロセスを生かし続けない（要求が無ければ落ちてよい）。
     affinityPersistTimer.unref?.();
+  }
+  function cancelStatePersistTimer() {
+    if (!statePersistTimer) return;
+    clearTimeout(statePersistTimer);
+    statePersistTimer = null;
+  }
+  function scheduleStatePersist(delayMs) {
+    stateDirty = true;
+    if (statePersistTimer || serverClosed) return;
+    statePersistTimer = setTimeout(() => {
+      statePersistTimer = null;
+      if (stateDirty) persistState();
+    }, delayMs);
+    statePersistTimer.unref?.();
   }
   let persistTail = Promise.resolve();
   function persistState({ strict = false } = {}) {
@@ -414,15 +436,30 @@ export function createProxyServer({
     // 既存の runtime-state.json へ相乗りする。新しいファイルは作らない。
     if (affinityPersistEnabled()) {
       snapshot.sessionAffinity = sessionAffinity.export();
-      affinityDirty = false;
-      cancelAffinityPersistTimer();
     }
+    affinityDirty = false;
+    cancelAffinityPersistTimer();
+    stateDirty = false;
+    cancelStatePersistTimer();
+    lastStatePersistAt = accountManager.now();
     const write = persistTail.then(() => stateWriter(snapshot));
     persistTail = write.catch(error => {
       logger?.(strict || accountManager.quotaRecoveryEnabled()
         ? 'quota_recovery result=persistence-failed' : `state persist failed: ${shortErrorMessage(error)}`);
     });
     return strict ? write : persistTail;
+  }
+  async function flushState() {
+    try {
+      const finishing = [];
+      for (const [response, pending] of pendingStateRequests) {
+        if (response.writableFinished) finishing.push(pending);
+      }
+      if (finishing.length > 0) await Promise.all(finishing);
+      await (stateDirty || affinityDirty ? persistState() : persistTail);
+    } catch {
+      // 終了処理は保存の成否にかかわらず進める。
+    }
   }
   const checkPersistedRefreshIntents = async () => {
     if (await reconcilePersistedRefreshIntents({ accountManager, secretStore, logger })) {
@@ -810,6 +847,7 @@ export function createProxyServer({
     requestArrivalOrder.set(req, ++requestArrivalCount);
     // 外側の catch から読めるよう try の前に作る。forwardWithRotation が値を入れる。
     const proxyErrorContext = { account: null, sid: null };
+    let finishStateRequest;
     // 上限を超えた要求より後に同じ接続で届いた要求（本文を読まない要求も含む）。
     if (arrivedAfterTooLarge(req)) {
       req.resume();
@@ -1134,6 +1172,12 @@ export function createProxyServer({
       if (usagePollingEnabled(config) && !usageScheduler.hasAttempted()) {
         await usageScheduler.refreshNow();
       }
+      const currentAccountId = stateWriter ? accountManager.getCurrentAccount()?.id : undefined;
+      if (stateWriter) {
+        const { promise, resolve } = Promise.withResolvers();
+        pendingStateRequests.set(res, promise);
+        finishStateRequest = resolve;
+      }
       await forwardWithRotation({
         req,
         res,
@@ -1172,7 +1216,14 @@ export function createProxyServer({
         proxyErrorContext,
         persistQuotaRecovery: () => persistState({ strict: true }),
       });
-      await persistState();
+      if (stateWriter) {
+        const delayMs = lastStatePersistAt + statePersistIntervalMs - accountManager.now();
+        if (res.statusCode >= 400 || currentAccountId !== accountManager.getCurrentAccount()?.id || delayMs <= 0) {
+          await persistState();
+        } else {
+          scheduleStatePersist(delayMs);
+        }
+      }
     } catch (error) {
       // 上限を超えた要求より後に同じ接続で届いた要求（それ自体が上限を超えたものを含む）。
       // 応答は接続とともに捨てられるので、何も返さない。
@@ -1195,11 +1246,22 @@ export function createProxyServer({
       } else {
         res.destroy(error);
       }
+    } finally {
+      if (finishStateRequest) {
+        pendingStateRequests.delete(res);
+        finishStateRequest();
+      }
     }
   });
 
   usageScheduler.start(server);
-  server.on('close', cancelAffinityPersistTimer);
+  server.flushState = flushState;
+  server.on('listening', () => { serverClosed = false; });
+  server.on('close', () => {
+    serverClosed = true;
+    cancelAffinityPersistTimer();
+    cancelStatePersistTimer();
+  });
   return server;
 }
 
