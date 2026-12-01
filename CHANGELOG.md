@@ -2,7 +2,7 @@
 
 ## 未リリース
 
-- `sessionAffinity.viewFile` を指定すると、statusline などが読めるように、各セッションの送り先と全アカウントの枠を常駐 server が3秒ごとに1つの JSON ファイルへ書きます。既定では書きません。
+- `sessionAffinity.mode` が `observe` または `on` で、`sessionAffinity.viewFile` が有効な絶対パスのとき、常駐 server は各セッションの送り先と全アカウントの枠を3秒ごとに表示用 JSON ファイルへ書きます。既定では書きません。
 
 ## v0.5.1 — 2026-10-25
 

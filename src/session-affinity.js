@@ -142,7 +142,9 @@ export function normalizeSessionAffinity(raw) {
     drainStartUtilization: clampSetting(raw.drainStartUtilization, 'drainStartUtilization'),
     // 既定が真のキーなので、真偽値の `false` だけを「切った」と読む（型違いは既定へ）。
     persist: raw.persist !== false,
-    viewFile: typeof raw.viewFile === 'string' && isAbsolute(raw.viewFile) ? raw.viewFile : null,
+    viewFile: typeof raw.viewFile === 'string' && !raw.viewFile.includes('\0') && isAbsolute(raw.viewFile)
+      ? raw.viewFile
+      : null,
   });
 }
 
@@ -701,15 +703,15 @@ export class SessionAffinity {
     return { ...snapshot(hash, entry, modelFamily), lastSent: typeof entry.lastSent === 'string' ? entry.lastSent : null };
   }
 
-  viewEntries({ now = this.now() } = {}) {
+  viewEntries({ now = this.now(), families = [] } = {}) {
     const entries = [];
     for (const [k, entry] of this.entries) {
       const view = this.peek(k, { now });
       if (!view) continue;
       const a = view.lastSent ?? view.detour ?? view.bound;
-      const families = new Set([...Object.keys(entry.families), ...Object.keys(entry.detours ?? {})]);
+      const modelFamilies = new Set([...Object.keys(entry.families), ...Object.keys(entry.detours ?? {}), ...families]);
       const familyAccounts = [];
-      for (const modelFamily of families) {
+      for (const modelFamily of modelFamilies) {
         if (!modelFamily) continue;
         const familyView = this.peek(k, { modelFamily, now });
         const account = familyView.lastSent ?? familyView.detour ?? familyView.bound;

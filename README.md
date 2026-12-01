@@ -681,6 +681,8 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 
 `GET /internal/session/<sid>?family=fable` は、12桁のセッション指紋を指定して、そのセッションのアカウントと枠を読み取る口です。statusline などが常駐 server に問い合わせずに読むには、`sessionAffinity.viewFile` に `/absolute/path/to/session-view.json` のような絶対パスを指定します。`mode` が `observe` または `on` の間、保持中の全セッションと全アカウントの枠を3秒固定の周期で1つの JSON ファイルに書きます。既定の `null` や `mode: "off"` では書きません。設定は起動と `POST /internal/reload` で読み直します。
 
+不正なパスは `affinity_view_file warning=invalid-path` を記録し、書き込みを無効にします。本体の設定・状態ファイルと同じ場所を指定した場合も書き込みを無効にし、`affinity_view_file warning=reserved-path` を記録します。
+
 ```json
 {
   "v": 1,
@@ -695,9 +697,9 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 }
 ```
 
-`sessions` の鍵はセッション ID の SHA-256 の先頭12桁です。`a` は直前の送信先、迂回先、結び付け先の順で、最初に値があるアカウント ID です。`f` には `a` と異なる系統別のアカウントだけが入り、該当する系統がない場合は省略されます。`weeklyScoped` の各要素は `key`、`utilization`、`resetAt` を持ちます。資格情報と生のセッション ID は含みません。`name` には登録された表示名が入るため、表示名にメールアドレスを使っている場合はその値が入ります。
+`sessions` の鍵はセッション ID の SHA-256 の先頭12桁です。`a` は直前の送信先、迂回先、結び付け先の順で、最初に値があるアカウント ID です。`f` には `a` と異なる系統別のアカウントだけが入り、該当する系統がない場合は省略されます。`weeklyScoped` の各要素は `key`、`utilization`、`resetAt` を持ちます。資格情報と生のセッション ID は含みません。表示名が `@` を含むときは `name` が `null` になり、読み手はアカウント ID を表示名に使います。
 
-`generatedAt` は写しを作った時刻の epoch ミリ秒です。読み手はこの時刻が古くなったら、常駐 server の停止などで更新が途切れたと判断できます。
+`generatedAt` は写しを作った時刻の epoch ミリ秒です。書き込みを無効にしたり書き先を替えたりしても前のファイルは残るため、読み手は `generatedAt` の古さで更新が止まったと判断できます。
 
 ### 再ログインなどの知らせ（`alerts`）
 
@@ -2299,9 +2301,11 @@ The three values of `mode`:
 
 `GET /internal/session/<sid>?family=fable` reads the account and quota for a session by its 12-character fingerprint. To let a statusline read this information without contacting the server, set `sessionAffinity.viewFile` to an absolute path such as `/absolute/path/to/session-view.json`. While `mode` is `observe` or `on`, the server writes all retained sessions and account quotas to one JSON file on a fixed three-second interval. The default `null` and `mode: "off"` disable writing. The server reads the setting at startup and on `POST /internal/reload`.
 
+An invalid path logs `affinity_view_file warning=invalid-path` and disables writing. A path to a server configuration or state file also disables writing and logs `affinity_view_file warning=reserved-path`.
+
 The JSON contains the schema version `v` (currently `1`), `generatedAt` (epoch milliseconds), `affinityMode`, `currentAccount`, `accounts`, and `sessions`. Accounts are keyed by ID and contain `name`, `status`, and `quota`. Quotas, when available, contain `unified7d`, `unified7dReset`, and a `weeklyScoped` array whose entries contain `key`, `utilization`, and `resetAt`. Sessions are keyed by the first 12 hex digits of the session ID's SHA-256. Each session's `a` is the first available account ID among the last account used, the detour account, and the binding. The optional `f` maps model families to account IDs that differ from `a`.
 
-The file contains no credentials or raw session IDs. The `name` field carries the registered display name, which can be an email address. Readers can use the age of `generatedAt` to detect when updates have stopped, for example when the server has shut down.
+The file contains no credentials or raw session IDs. When the display name contains `@`, `name` is `null` and readers use the account ID as the display name. Disabling writes or changing the destination leaves the previous file in place, so readers can use the age of `generatedAt` to detect when updates have stopped.
 
 #### Alerts for Re-Login and Other Problems (`alerts`)
 

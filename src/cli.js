@@ -24,7 +24,7 @@ import {
   proxyListenHost,
   saveConfig,
 } from './config.js';
-import { createProxyServer, defaultTokenRefresher, isCanonicalFableModelId } from './proxy-server.js';
+import { createProxyServer, defaultTokenRefresher, isCanonicalFableModelId, isSessionViewReservedPath } from './proxy-server.js';
 import { isFableScopeIdentity } from './quota.js';
 import { createServerLogWriter } from './log-rotation.js';
 import { normalizeObservability } from './usage-observation.js';
@@ -405,14 +405,15 @@ function renderPrepareResume(result) {
 }
 
 async function runServer({ write }) {
-  const config = await loadOrCreateConfig();
+  const configPath = getConfigPath();
+  const config = await loadOrCreateConfig(configPath);
   const listenHost = proxyListenHost(config);
   const loginOverride = await localClaudeLoginOverrideSource();
   const credentialOwnership = credentialOwnershipConfiguration(config.accounts, loginOverride);
   if (ensureCredentialRevisions(config)) await saveConfig(config);
   // Built before the AccountManager so that every account switch — including
   // one that happens while the server is still coming up — reaches the log.
-  const logPath = join(dirname(getConfigPath()), 'server.log');
+  const logPath = join(dirname(configPath), 'server.log');
   const logWriter = process.stdout.isTTY ? null : createServerLogWriter(serverLogWriterOptions(config, logPath));
   const baseLogger = line => {
     if (logWriter) logWriter.write(line);
@@ -459,7 +460,7 @@ async function runServer({ write }) {
   // `alerts` の節が無くても見張りは作り、そのときは何もしない（タイマー・ログ・状態の節も無い）。
   // 再読込（ログインのたび）で節を足せば、その時から効く。
   // ログインの期限の知らせで送った段は、設定のフォルダの alert-expiry.json に覚える（drift-watch.json と同じ置き方）。
-  const alertExpiryPath = join(dirname(getConfigPath()), 'alert-expiry.json');
+  const alertExpiryPath = join(dirname(configPath), 'alert-expiry.json');
   const alertWatch = createAlertWatch({
     accountManager,
     // 送り手は Promise を返す execFile を前提にしている。
@@ -472,7 +473,7 @@ async function runServer({ write }) {
   });
   // 版・モデル・キャッシュの変化の見張り。起動のときに `alerts` の節が有効なときだけ作る。
   // 知らせは alertWatch の口から出し、状態は設定のフォルダの drift-watch.json に置く。
-  const driftStatePath = join(dirname(getConfigPath()), 'drift-watch.json');
+  const driftStatePath = join(dirname(configPath), 'drift-watch.json');
   driftLink.connect({
     enabled: normalizeAlertSettings(config.alerts).enabled,
     alertWatch,
@@ -482,6 +483,8 @@ async function runServer({ write }) {
     readState: () => readJsonFile(driftStatePath, null),
     writeState: state => writeJsonFile(driftStatePath, state),
   });
+  const sessionViewReservedPaths = [configPath, statePath, logPath, alertExpiryPath, driftStatePath].map(path => resolve(path));
+  await cleanupStaleSessionViewTmpFiles(config.sessionAffinity, sessionViewReservedPaths, { logger });
   const server = createProxyServer({
     accountManager,
     secretStore,
@@ -509,6 +512,7 @@ async function runServer({ write }) {
     credentialChangedAccountIds,
     stateWriter: createRuntimeStateWriter(statePath),
     sessionViewWriter: writeSessionViewFile,
+    sessionViewReservedPaths,
     serviceGeneration: process.env.CLAUDE_ROTATOR_SERVICE_GENERATION || null,
     // 要求ごとの使用量イベント（日付ごとの usage-events-YYYYMMDD.jsonl）。既定 ~/.config/claude-rotator/usage-events/、
     // CLAUDE_ROTATOR_USAGE_EVENTS_DIR で上書きできる。
@@ -536,6 +540,21 @@ async function runServer({ write }) {
 export async function writeSessionViewFile(path, value) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   await writeJsonFile(path, value);
+}
+
+export async function cleanupStaleSessionViewTmpFiles(settings, reservedPaths, { logger = null, ...options } = {}) {
+  const { mode, viewFile } = normalizeSessionAffinity(settings);
+  if (mode === 'off' || viewFile === null || isSessionViewReservedPath(viewFile, reservedPaths)) return;
+  let cleanupFailed;
+  try {
+    const { failed } = await removeStaleTmpFiles(viewFile, options);
+    cleanupFailed = failed.length > 0;
+  } catch {
+    cleanupFailed = true;
+  }
+  if (cleanupFailed) {
+    try { logger?.('session_view_file result=cleanup-failed'); } catch {}
+  }
 }
 
 /**

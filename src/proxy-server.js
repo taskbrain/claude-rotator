@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isUserTurnBoundary, urgencyMode } from './account-urgency.js';
 
 import {
@@ -181,6 +183,7 @@ export function createProxyServer({
   sessionAffinityPersistIntervalMs = SESSION_AFFINITY_PERSIST_INTERVAL_MS,
   sessionViewWriter = null,
   sessionViewIntervalMs = SESSION_VIEW_INTERVAL_MS,
+  sessionViewReservedPaths = [],
   platform = process.platform,
   serviceGeneration = null,
   // 試験用の注入口。本番は既定（DEFAULT_REQUEST_BODY_DRAIN）のまま。
@@ -318,6 +321,7 @@ export function createProxyServer({
   const duplicateRefreshAccounts = new WeakSet();
   let credentialOwnershipRestartRequired = false;
   let operationalStateCheck = Promise.resolve();
+  let operationalStateReady = false;
 
   const usageObservationTracker = createUsageObservationTracker();
   const usageRequestOptions = {
@@ -480,7 +484,7 @@ export function createProxyServer({
     });
   }
   operationalStateCheck = checkInitialCredentialState();
-  operationalStateCheck.catch(() => {});
+  operationalStateCheck.then(() => { operationalStateReady = true; }, () => {});
 
   // openaiBridge の設定解決結果はここでキャッシュする（起動時に1回、以後は
   // POST /internal/reload のときだけ再計算する）。毎リクエスト resolveOpenAiBridgeSettings()
@@ -574,7 +578,7 @@ export function createProxyServer({
 
   let sessionViewTimer = null;
   let sessionViewClosed = false;
-  let sessionViewWriting = false;
+  let sessionViewWrite = null;
   let sessionViewWriteFailed = false;
 
   function stopSessionViewTimer() {
@@ -585,27 +589,31 @@ export function createProxyServer({
 
   function configureSessionView() {
     const { viewFile } = sessionAffinitySettings;
+    const reserved = viewFile !== null && isSessionViewReservedPath(viewFile, sessionViewReservedPaths);
     if (viewFile === null && config.sessionAffinity?.viewFile != null) {
       logger?.('affinity_view_file warning=invalid-path');
+    } else if (reserved) {
+      logger?.('affinity_view_file warning=reserved-path');
     }
-    if (sessionViewClosed || !sessionViewWriter || !sessionAffinity || viewFile === null) {
+    if (sessionViewClosed || !sessionViewWriter || !sessionAffinity || viewFile === null || reserved) {
       stopSessionViewTimer();
     } else if (sessionViewTimer === null) {
-      sessionViewTimer = setInterval(writeSessionView, sessionViewIntervalMs);
+      sessionViewTimer = setInterval(() => {
+        if (!operationalStateReady || sessionViewWrite !== null) return;
+        sessionViewWrite = writeSessionView().finally(() => { sessionViewWrite = null; });
+      }, sessionViewIntervalMs);
       sessionViewTimer.unref?.();
     }
   }
 
   async function writeSessionView() {
-    if (sessionViewWriting) return;
-    sessionViewWriting = true;
     let failed = false;
     try {
       const { mode, viewFile } = sessionAffinitySettings;
       const generatedAt = accountManager.now();
       const status = accountManager.getStatus();
       const accounts = Object.fromEntries((status.accounts || []).map(({ id, name, status, quota }) => [id, {
-        name: name ?? null,
+        name: typeof name === 'string' && name.includes('@') ? null : name ?? null,
         status: status ?? null,
         quota: quota == null ? null : {
           unified7d: quota.unified7d ?? null,
@@ -617,7 +625,7 @@ export function createProxyServer({
           })),
         },
       }]));
-      const sessions = Object.fromEntries(sessionAffinity.viewEntries({ now: generatedAt })
+      const sessions = Object.fromEntries(sessionAffinity.viewEntries({ now: generatedAt, families: ['fable'] })
         .map(({ k, ...view }) => [k, view]));
       await sessionViewWriter(viewFile, {
         v: 1,
@@ -629,8 +637,6 @@ export function createProxyServer({
       });
     } catch {
       failed = true;
-    } finally {
-      sessionViewWriting = false;
     }
     if (failed === sessionViewWriteFailed) return;
     sessionViewWriteFailed = failed;
@@ -1111,6 +1117,7 @@ export function createProxyServer({
         // 表が変わった reload はここで1回だけ保存する。`on→off` では節を落とした
         // 状態で書き直すので、保存ファイルに古い表が残らない。
         if (affinityTableChanged) await persistState();
+        if (sessionViewWrite !== null) await sessionViewWrite;
         sendJson(res, 200, statusJson());
         return;
       }
@@ -1277,6 +1284,22 @@ export function createProxyServer({
   });
   configureSessionView();
   return server;
+}
+
+export function isSessionViewReservedPath(viewFile, reservedPaths) {
+  if (reservedPaths.length === 0) return false;
+  const resolved = resolve(viewFile);
+  const location = sessionViewPathLocation(viewFile);
+  return reservedPaths.some(path => resolve(path) === resolved || sessionViewPathLocation(path) === location);
+}
+
+function sessionViewPathLocation(path) {
+  try {
+    // rename がたどるのは親ディレクトリまで。
+    return join(realpathSync.native(dirname(path)), basename(path));
+  } catch {
+    return resolve(path);
+  }
 }
 
 async function reconcilePersistedRefreshIntents({ accountManager, secretStore, logger }) {

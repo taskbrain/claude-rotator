@@ -946,6 +946,25 @@ describe('SessionAffinity holds', () => {
 });
 
 describe('SessionAffinity#viewEntries', () => {
+  it('includes requested families that differ from the default detour until a send is recorded', () => {
+    const { affinity } = createAffinity();
+    const binding = reserve(affinity, 'session-detour', 'acct-a');
+    affinity.noteDetour('session-detour', { from: 'acct-a', to: 'acct-b', expectedGen: binding.gen });
+    reserve(affinity, 'session-bound', 'acct-a');
+
+    const families = ['fable'];
+    assert.deepEqual(affinity.viewEntries({ families }), [
+      { k: sidHash('session-detour'), a: 'acct-b', f: { fable: 'acct-a' } },
+      { k: sidHash('session-bound'), a: 'acct-a' },
+    ]);
+
+    affinity.noteSent('session-detour', 'acct-b');
+    assert.deepEqual(affinity.viewEntries({ families }), [
+      { k: sidHash('session-detour'), a: 'acct-b' },
+      { k: sidHash('session-bound'), a: 'acct-a' },
+    ]);
+  });
+
   it('uses last sent, then detour, then binding, and includes only differing family accounts', () => {
     const { affinity } = createAffinity();
     reserve(affinity, 'session-sent', 'acct-a');
@@ -1023,8 +1042,8 @@ describe('normalizeSessionAffinity', () => {
     assert.deepEqual(normalizeSessionAffinity(settings), settings);
   });
 
-  it('defaults viewFile to null unless it is an absolute path string', () => {
-    for (const viewFile of [undefined, null, '', 'relative/session-view.json', 42, {}, []]) {
+  it('defaults viewFile to null unless it is an absolute path string without NUL', () => {
+    for (const viewFile of [undefined, null, '', 'relative/session-view.json', 42, {}, [], '/invalid\0/view.json']) {
       assert.deepEqual(normalizeSessionAffinity({ ...FULL_SECTION, viewFile }), { ...FULL_SECTION, viewFile: null });
     }
   });
