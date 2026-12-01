@@ -679,9 +679,13 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 
 #### セッションの表示用ファイル（`sessionAffinity.viewFile`）
 
-`GET /internal/session/<sid>?family=fable` は、12桁のセッション指紋を指定して、そのセッションのアカウントと枠を読み取る口です。statusline などが常駐 server に問い合わせずに読むには、`sessionAffinity.viewFile` に `/absolute/path/to/session-view.json` のような絶対パスを指定します。`mode` が `observe` または `on` の間、保持中の全セッションと全アカウントの枠を3秒固定の周期で1つの JSON ファイルに書きます。既定の `null` や `mode: "off"` では書きません。設定は起動と `POST /internal/reload` で読み直します。
+`GET /internal/session/<sid>?family=fable` は、12桁のセッション指紋を指定して、そのセッションのアカウントと枠を読み取る口です。statusline などが常駐 server に問い合わせずにセッションと枠の写しを読むには、`sessionAffinity.viewFile` に `/absolute/path/to/session-view.json` のような絶対パスを指定します。`mode` が `observe` または `on` の間、3秒固定の周期で1つの JSON ファイルに書きます。既定の `null` や `mode: "off"` では書きません。設定は起動と `POST /internal/reload` で読み直します。
 
-不正なパスは `affinity_view_file warning=invalid-path` を記録し、書き込みを無効にします。本体の設定・状態ファイルと同じ場所を指定した場合も書き込みを無効にし、`affinity_view_file warning=reserved-path` を記録します。
+セッションごとの送り先の表示に `sessions` を使えるのは `mode: "on"` のときだけです。`observe` でも `accounts` は更新されますが、要求の送り先はセッションの表に記録されません。`sessions` は空のままか、`on` のときの行が残ります。送り先が変わっても、残っている行には新しい `generatedAt` と一緒に以前の送り先が出ます。
+
+`accounts` の `quota` に入るのは週の枠（7日枠と、モデルなどで分かれた週の枠）だけです。`fiveHourWindow.enabled: true` でも5時間枠は写しに入りません。5時間枠が要る場合は、従来どおり `GET /internal/status` などから取得してください。
+
+不正なパスは `affinity_view_file warning=invalid-path` を記録し、書き込みを無効にします。本体が使う設定ファイル、`runtime-state.json`、`server.log`、`alert-expiry.json`、`drift-watch.json` の5つと同じパスを指定した場合も書き込みを無効にし、`affinity_view_file warning=reserved-path` を記録します。親フォルダのシンボリックリンクを解いて同じパスになる別名も対象です。大文字小文字を区別しないファイルシステムでファイル名の大文字小文字だけが異なる表記、本体のファイル自体がシンボリックリンクの場合のリンク先、ローテーション後のログ（`server.log.1` など）、日ごとの使用量ログ、Linux のアカウントごとの資格情報ファイルは検出しません。書き込みは既存のファイルを置き換えるため、`viewFile` には表示専用のパスを指定してください。
 
 ```json
 {
@@ -697,7 +701,7 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 }
 ```
 
-`sessions` の鍵はセッション ID の SHA-256 の先頭12桁です。`a` は直前の送信先、迂回先、結び付け先の順で、最初に値があるアカウント ID です。`f` には `a` と異なる系統別のアカウントだけが入り、該当する系統がない場合は省略されます。`weeklyScoped` の各要素は `key`、`utilization`、`resetAt` を持ちます。資格情報と生のセッション ID は含みません。表示名が `@` を含むときは `name` が `null` になり、読み手はアカウント ID を表示名に使います。アカウント ID は `accounts` の鍵および `currentAccount`、`a`、`f` にそのまま書かれるため、`claude-rotator login --id <id>` で指定したり設定ファイルに手書きしたりした ID に `@` が含まれる場合（メールアドレスなど）は、その値が写しに入ります。
+`sessions` の鍵はセッション ID の SHA-256 の先頭12桁です。`a` は直前の送信先、迂回先、結び付け先の順で、最初に値があるアカウント ID です。`f` には `a` と異なる系統別のアカウントだけが入り、該当する系統がない場合は省略されます。`weeklyScoped` の各要素は `key`、`utilization`、`resetAt` を持ちます。資格情報と生のセッション ID は含みません。表示名が `@` を含むときは `name` が `null` になり、読み手はアカウント ID を表示名に使います。アカウント ID は `accounts` の鍵および `currentAccount`、`a`、`f` にそのまま書かれるため、`claude-rotator login --id <id>` で指定したり設定ファイルに手書きしたりした ID に `@` が含まれる場合（メールアドレスなど）は、その値が写しに入ります。`claude-rotator login` で `--id` を省略し、メールアドレスが表示名に使われる場合も、ID はアドレスを小文字にし、記号を `-` に置き換えた形で同じ箇所に出ます。ID から元のアドレスを読み取れる場合があります。
 
 `generatedAt` は写しを作った時刻の epoch ミリ秒です。書き込みを無効にしたり書き先を替えたりしても前のファイルは残るため、読み手は `generatedAt` の古さで更新が止まったと判断できます。
 
@@ -2299,13 +2303,17 @@ The three values of `mode`:
 
 ##### Session display file (`sessionAffinity.viewFile`)
 
-`GET /internal/session/<sid>?family=fable` reads the account and quota for a session by its 12-character fingerprint. To let a statusline read this information without contacting the server, set `sessionAffinity.viewFile` to an absolute path such as `/absolute/path/to/session-view.json`. While `mode` is `observe` or `on`, the server writes all retained sessions and account quotas to one JSON file on a fixed three-second interval. The default `null` and `mode: "off"` disable writing. The server reads the setting at startup and on `POST /internal/reload`.
+`GET /internal/session/<sid>?family=fable` reads the account and quota for a session by its 12-character fingerprint. To let a statusline read a snapshot of session and quota information without contacting the server, set `sessionAffinity.viewFile` to an absolute path such as `/absolute/path/to/session-view.json`. While `mode` is `observe` or `on`, the server writes to one JSON file on a fixed three-second interval. The default `null` and `mode: "off"` disable writing. The server reads the setting at startup and on `POST /internal/reload`.
 
-An invalid path logs `affinity_view_file warning=invalid-path` and disables writing. A path to a server configuration or state file also disables writing and logs `affinity_view_file warning=reserved-path`.
+Use `sessions` to display per-session destinations only when `mode` is `on`. In `observe`, `accounts` still updates, but the server does not record request destinations in the session table. `sessions` stays empty or retains entries from `on`. Even if requests go to a different account, a retained entry can still show the previous account alongside a fresh `generatedAt`.
+
+The `quota` in `accounts` includes only weekly limits (the seven-day limit and scoped weekly limits, such as per-model limits). The snapshot omits five-hour limits even with `fiveHourWindow.enabled: true`. Continue to use `GET /internal/status` or another existing reader for five-hour limits.
+
+An invalid path logs `affinity_view_file warning=invalid-path` and disables writing. The server also disables writing and logs `affinity_view_file warning=reserved-path` if the path matches one of its five reserved files (the configuration file, `runtime-state.json`, `server.log`, `alert-expiry.json`, and `drift-watch.json`). The check also catches aliases that match after resolving symlinks in the parent directory. It does not catch filenames that differ only in case on a case-insensitive filesystem, the target of a reserved file that is itself a symlink, rotated logs such as `server.log.1`, daily usage logs, or per-account credential files on Linux. Writing replaces an existing file, so give `viewFile` a path dedicated to this snapshot.
 
 The JSON contains the schema version `v` (currently `1`), `generatedAt` (epoch milliseconds), `affinityMode`, `currentAccount`, `accounts`, and `sessions`. Accounts are keyed by ID and contain `name`, `status`, and `quota`. Quotas, when available, contain `unified7d`, `unified7dReset`, and a `weeklyScoped` array whose entries contain `key`, `utilization`, and `resetAt`. Sessions are keyed by the first 12 hex digits of the session ID's SHA-256. Each session's `a` is the first available account ID among the last account used, the detour account, and the binding. The optional `f` maps model families to account IDs that differ from `a`.
 
-The file contains no credentials or raw session IDs. When the display name contains `@`, `name` is `null` and readers use the account ID as the display name. Account IDs are written as-is as keys in `accounts` and in `currentAccount`, `a`, and `f`, so an ID containing `@`, such as an email address, appears in the file if you set it with `claude-rotator login --id <id>` or enter it by hand in the configuration file. Disabling writes or changing the destination leaves the previous file in place, so readers can use the age of `generatedAt` to detect when updates have stopped.
+The file contains no credentials or raw session IDs. When the display name contains `@`, `name` is `null` and readers use the account ID as the display name. Account IDs are written as-is as keys in `accounts` and in `currentAccount`, `a`, and `f`, so an ID containing `@`, such as an email address, appears in the file if you set it with `claude-rotator login --id <id>` or enter it by hand in the configuration file. If you omit `--id` from `claude-rotator login` and the email address is used as the display name, the ID appears in the same places with the address lowercased and its punctuation replaced with `-`. The original address may still be recognizable from the ID. Disabling writes or changing the destination leaves the previous file in place, so readers can use the age of `generatedAt` to detect when updates have stopped.
 
 #### Alerts for Re-Login and Other Problems (`alerts`)
 

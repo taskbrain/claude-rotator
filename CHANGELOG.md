@@ -2,7 +2,7 @@
 
 ## 未リリース
 
-- `sessionAffinity.mode` が `observe` または `on` で、`sessionAffinity.viewFile` が有効な絶対パスのとき、常駐 server は各セッションの送り先と全アカウントの枠を3秒ごとに表示用 JSON ファイルへ書きます。既定では書きません。
+- `sessionAffinity.mode` が `observe` または `on` で、`sessionAffinity.viewFile` が有効な絶対パスのとき、常駐 server は各アカウントの週の枠（7日枠と、モデルなどで分かれた週の枠）を3秒ごとに表示用 JSON ファイルへ書きます。`fiveHourWindow.enabled: true` でも5時間枠は入らないため、必要な場合は従来どおり `GET /internal/status` などから取得してください。セッションごとの送り先の表示に `sessions` を使えるのは `on` のときだけです。`observe` でも `accounts` は更新されますが、`sessions` は空のままか、`on` のときの行が残ります。既定では書きません。
 
 ## v0.5.1 — 2026-10-25
 

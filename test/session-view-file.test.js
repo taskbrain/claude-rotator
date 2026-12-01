@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { it } from 'node:test';
@@ -65,11 +66,27 @@ function setup(t, {
 }
 
 async function listen(server) {
-  const listening = once(server, 'listening');
-  server.listen(0, '127.0.0.1');
-  await listening;
-  assert.notEqual(server.address().port, 37891);
-  return `http://127.0.0.1:${server.address().port}`;
+  const host = '127.0.0.1';
+  const maxAttempts = 5;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    // Select the port separately because closing the proxy stops its view timer.
+    const probe = createServer(socket => socket.destroy());
+    await once(probe.listen(0, host), 'listening');
+    const { port } = probe.address();
+    const closed = once(probe, 'close');
+    probe.close();
+    await closed;
+    if (port === 37891) continue;
+
+    try {
+      await once(server.listen(port, host), 'listening');
+      return `http://${host}:${port}`;
+    } catch (error) {
+      // Another process may claim the port after the probe releases it.
+      if (error.code !== 'EADDRINUSE') throw error;
+    }
+  }
+  assert.fail(`Could not obtain a loopback port other than 37891 in ${maxAttempts} attempts`);
 }
 
 async function request(url, method = 'GET') {
