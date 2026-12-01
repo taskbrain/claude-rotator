@@ -1,10 +1,9 @@
-// セッション鍵の抽出・正規化・指紋化。
+// 要求のヘッダと本文からセッション鍵を取り出し、`sidHash()` で指紋化する。
 //
-// 出所: sticky（`feat/session-affinity` の `src/session-affinity.js:52-160`）から
-// **純関数だけ**を意味を変えずに切り出したもの。sticky が後から同じ実装を持ち込むと
-// 同じ行に桁数の違う `sid=` が2つ並ぶので、実装は1箇所に置く。
-// `test/session-key.test.js` は sticky の `test/session-affinity.test.js` と
-// 同じ入力・同じ期待値にしてある。将来の統合で差が出ないようにするためである。
+// 有効なヘッダの値を優先し、使えなければ本文から鍵を取り出す。
+// 本文から読んだ値は、解析結果として保持する前に正規化する。そのため
+// `normalizeSessionKey` と `MAX_SESSION_KEY_LENGTH` は `src/request-body-facts.js` の
+// 1箇所に定義し、このファイルからも同じものを再エクスポートする。
 //
 // **生のセッション id をログ・状態ファイル・エラーへ出さない。** 外へ出てよいのは
 // `sidHash()` が返す sha256 の先頭 12 桁だけとする。
