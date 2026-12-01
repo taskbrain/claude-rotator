@@ -18,11 +18,22 @@ import { close, listen, requestJson } from './helpers/mapping-proxy.js';
 const START_MS = Date.parse('2026-01-01T00:00:00Z');
 const INTERVAL_MS = 5_000;
 
-async function setup(t, { writeState, affinityInterval, beforeReply, reply, accountType = 'apikey' } = {}) {
+async function listenOnTestPort(server) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const listening = await listen(server);
+    if (new URL(listening.url).port !== '37891') return listening;
+    await close(server);
+  }
+  assert.fail('Could not get an ephemeral port other than 37891 after five attempts');
+}
+
+async function setup(t, {
+  writeState, affinityInterval, beforeReply, reply, accountType = 'apikey', logger,
+} = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START_MS });
   let clockOffset = 0;
   let requestCount = 0;
-  const upstream = await listen(http.createServer(async (req, res) => {
+  const upstream = await listenOnTestPort(http.createServer(async (req, res) => {
     const count = ++requestCount;
     await beforeReply?.(count);
     if (reply?.(count, req, res)) return;
@@ -30,16 +41,16 @@ async function setup(t, { writeState, affinityInterval, beforeReply, reply, acco
     res.end(JSON.stringify({ usage: { input_tokens: count, output_tokens: 1 } }));
   }));
   t.after(() => close(upstream.server));
-  assert.notEqual(new URL(upstream.url).port, '37891');
   const accounts = ['sample-a', 'sample-b'].map(id => ({ id, type: accountType }));
   const accountManager = new AccountManager({ accounts, now: () => Date.now() + clockOffset });
   const secretStore = new MemorySecretStore();
   const credentialField = accountType === 'oauth' ? 'accessToken' : 'apiKey';
   for (const { id } of accounts) await secretStore.set(id, { [credentialField]: randomUUID() });
   const writes = [];
-  const proxy = await listen(createProxyServer({
+  const proxy = await listenOnTestPort(createProxyServer({
     accountManager,
     secretStore,
+    logger,
     allowLiveClaudeCodeCredentials: false,
     currentCredentialReader: async () => null,
     currentProfileFetcher: async () => assert.fail('unexpected profile request'),
@@ -57,7 +68,6 @@ async function setup(t, { writeState, affinityInterval, beforeReply, reply, acco
     sessionAffinityPersistIntervalMs: affinityInterval,
   }));
   t.after(() => close(proxy.server));
-  assert.notEqual(new URL(proxy.url).port, '37891');
 
   function ask({ path = '/v1/messages', session } = {}) {
     return requestJson(`${proxy.url}${path}`, {
@@ -354,6 +364,46 @@ it('retries a failed write on the next interval with the latest state and bindin
   assert.equal(writes.length, 2);
   assert.equal(writes[1].sessionAffinity.entries.length, 1);
   assert.equal(writes[1].accounts[0].usage.totalRequests, 2);
+});
+
+it('keeps a successful response and retries when exporting state throws', async t => {
+  const failures = [];
+  const { ask, writes, tick, accountManager } = await setup(t, {
+    logger(line) {
+      if (line.startsWith('state persist failed:')) failures.push(line);
+    },
+  });
+  const unhandledRejections = [];
+  const onUnhandledRejection = reason => unhandledRejections.push(reason);
+  process.on('unhandledRejection', onUnhandledRejection);
+  t.after(() => process.off('unhandledRejection', onUnhandledRejection));
+
+  const savedState = accountManager.exportState();
+  savedState.accounts[1].rateLimitedUntil = 9e15;
+  accountManager.restoreState(savedState);
+
+  const response = await ask();
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, { usage: { input_tokens: 1, output_tokens: 1 } });
+  await new Promise(setImmediate);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(failures, ['state persist failed: Invalid time value']);
+
+  tick(INTERVAL_MS);
+  await new Promise(setImmediate);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(failures, Array(2).fill('state persist failed: Invalid time value'));
+
+  accountManager.accounts[1].rateLimitedUntil = null;
+  tick(INTERVAL_MS - 1);
+  await Promise.resolve();
+  assert.deepEqual(writes, []);
+  tick(1);
+  await new Promise(setImmediate);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].accounts[0].usage.totalRequests, 1);
+  assert.equal(writes[0].accounts[1].rateLimitedUntil, null);
+  assert.deepEqual(unhandledRejections, []);
 });
 
 it('stops the scheduled write on close and keeps the pending changes available to flush', async t => {

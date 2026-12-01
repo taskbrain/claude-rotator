@@ -424,11 +424,30 @@ export function createProxyServer({
   function scheduleStatePersist(delayMs) {
     stateDirty = true;
     if (statePersistTimer || serverClosed) return;
-    statePersistTimer = setTimeout(() => {
+    statePersistTimer = setTimeout(async () => {
       statePersistTimer = null;
-      if (stateDirty) persistState();
+      if (!stateDirty) return;
+      let now = lastStatePersistAt;
+      try {
+        now = accountManager.now();
+        await persistState();
+      } catch (error) {
+        retryStatePersist(now);
+        logStatePersistFailure(error);
+      }
     }, Math.max(0, Math.min(delayMs, statePersistIntervalMs)));
     statePersistTimer.unref?.();
+  }
+  function retryStatePersist(now) {
+    affinityDirty = affinityPersistEnabled();
+    cancelAffinityPersistTimer();
+    cancelStatePersistTimer();
+    lastStatePersistAt = now;
+    scheduleStatePersist(statePersistIntervalMs);
+  }
+  function logStatePersistFailure(error, strict = false) {
+    logger?.(strict || accountManager.quotaRecoveryEnabled()
+      ? 'quota_recovery result=persistence-failed' : `state persist failed: ${shortErrorMessage(error)}`);
   }
   let persistTail = Promise.resolve();
   function persistState({ strict = false } = {}) {
@@ -449,15 +468,8 @@ export function createProxyServer({
     const write = persistTail.then(() => stateWriter(snapshot));
     const settled = write.catch(error => {
       // 後続のスナップショットがあれば、失敗した書き込みの代わりになる。
-      if (persistTail === settled) {
-        affinityDirty = affinityPersistEnabled();
-        cancelAffinityPersistTimer();
-        cancelStatePersistTimer();
-        lastStatePersistAt = accountManager.now();
-        scheduleStatePersist(statePersistIntervalMs);
-      }
-      logger?.(strict || accountManager.quotaRecoveryEnabled()
-        ? 'quota_recovery result=persistence-failed' : `state persist failed: ${shortErrorMessage(error)}`);
+      if (persistTail === settled) retryStatePersist(accountManager.now());
+      logStatePersistFailure(error, strict);
     });
     persistTail = settled;
     return strict ? write : persistTail;
@@ -1261,8 +1273,10 @@ export function createProxyServer({
       }
     } finally {
       if (finishStateRequest) {
+        let now = lastStatePersistAt;
         try {
-          const delayMs = lastStatePersistAt + statePersistIntervalMs - accountManager.now();
+          now = accountManager.now();
+          const delayMs = lastStatePersistAt + statePersistIntervalMs - now;
           if (serverClosed || res.statusCode >= 400 || delayMs <= 0 || requestState.immediate
             || requestState.accountStopVersion !== accountManager.accountStopVersion
             || requestState.currentAccountId !== accountManager.getCurrentAccount()?.id
@@ -1271,6 +1285,9 @@ export function createProxyServer({
           } else {
             scheduleStatePersist(delayMs);
           }
+        } catch (error) {
+          retryStatePersist(now);
+          logStatePersistFailure(error);
         } finally {
           pendingStateRequests.delete(res);
           finishStateRequest();
