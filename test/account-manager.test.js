@@ -1555,7 +1555,7 @@ describe('AccountManager', () => {
       switchThreshold: 1,
       now: () => 1000,
     });
-    // scopedWeeklyQuotaUnavailableReason only ever returns the FIRST exhausted
+    // quotaUnavailableReason only ever returns the FIRST exhausted scoped
     // entry it finds; if an unrelated scoped cap comes first in the array, a
     // gate built on that single reason would never see the fable exhaustion
     // that follows it.
