@@ -5,7 +5,7 @@ import { setTimeout } from 'node:timers/promises';
 import { AccountUrgency, URGENCY_THRESHOLD } from './account-urgency.js';
 import { fetchProfile as defaultFetchProfile, fetchUsage as defaultFetchUsage } from './oauth.js';
 import { applyUsagePayload, emptyQuota, scopeMatchesModelFamily } from './quota.js';
-import { detectProxyEnv, loadSeatConfig, QUARANTINE_PATTERN, QUARANTINE_PREFIX } from './seat-swap-config.js';
+import { detectProxyEnv, loadSeatLanes, QUARANTINE_PATTERN, QUARANTINE_PREFIX } from './seat-swap-config.js';
 import { asciiJson, fail, json, METADATA_MAX_BYTES, object, safeError } from './seat-swap-safety.js';
 import { inTestContext, MacOSStore, MemoryStore } from './seat-swap-store.js';
 
@@ -36,6 +36,8 @@ const WEEK_MS = 7 * 24 * 3_600_000;
 // failure before the switch stops.
 const WATCH_READ_ATTEMPTS = 3;
 const WATCH_RETRY_MS = 250;
+const HOUR_MS = 3_600_000;
+const MAX_SWITCH_HISTORY = 16;
 
 export const STAGES = Object.freeze(['import-read', 'import-vault', 'import-commit',
   'backup-outgoing', 'compare-lane', 'write-lane', 'verify-lane', 'write-metadata',
@@ -178,7 +180,15 @@ async function stableRead(store, service, allowChange = false) {
 
 function emptyLedger(config) {
   return { version: 1, laneService: config.lane.service, laneAccount: config.initialAccount,
-    updatedAt: null, reviewRequired: false, accounts: {}, quarantines: [], usage: {} };
+    updatedAt: null, reviewRequired: false, accounts: {}, quarantines: [], usage: {}, switches: [] };
+}
+
+// When the last switches of a lane happened (newest last), for the watch's
+// minimum stay and hourly cap. Times only.
+function switchHistory(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_SWITCH_HISTORY || !value.every(Number.isSafeInteger)) fail('HUMAN_REVIEW');
+  return [...value];
 }
 
 const finite = value => (typeof value === 'number' && Number.isFinite(value) ? value : null);
@@ -198,17 +208,187 @@ function savedQuota(quota) {
   };
 }
 
+/**
+ * The ledger as one lane sees it: `laneAccount`, `owner: "lane" | "vault:…"`
+ * and the review flags of that lane. The single-lane form keeps this shape on
+ * disk (version 1). With `lanes`, the file is one shared ledger (version 2)
+ * and an account held by another lane appears here as being in its vault;
+ * `busyAccounts` keeps it out of this lane.
+ */
 async function readLedger(config) {
+  if (config.multi) return laneView(config, await readShared(config));
+  const raw = await config.files.readText(config.ledgerPath, { optional: true, privateFile: true });
+  if (raw === null) return null;
+  return singleLedger(config, json(raw));
+}
+
+async function writeLedger(config, ledger) {
+  if (!config.multi) return config.files.atomicWrite(config.ledgerPath, JSON.stringify(ledger));
+  // Only called under the state lock, so nothing else changes the file in between.
+  const shared = await readShared(config) ?? { version: 2, accounts: {}, lanes: {}, quarantines: [], usage: {} };
+  const laneId = config.laneId;
+  const needsReview = [];
+  for (const [id, entry] of Object.entries(ledger.accounts)) {
+    const before = shared.accounts[id]?.owner;
+    const elsewhere = typeof before === 'string' && before.startsWith('lane:') && before !== `lane:${laneId}`;
+    shared.accounts[id] = { owner: entry.owner === 'lane' ? `lane:${laneId}` : elsewhere ? before : entry.owner,
+      generation: entry.generation, sourceConsumed: true, sourceOwner: 'source-consumed',
+      sourceService: entry.sourceService, vaultService: entry.vaultService };
+    if (ledger.usage[id]) shared.usage[id] = ledger.usage[id];
+    else delete shared.usage[id];
+    // A review mark of this lane never lands on an account another lane is
+    // using: that lane would otherwise be blocked by this lane's stop.
+    if (entry.needsReview && !elsewhere) needsReview.push(id);
+  }
+  shared.lanes[laneId] = { laneService: ledger.laneService, laneAccount: ledger.laneAccount, updatedAt: ledger.updatedAt,
+    reviewRequired: ledger.reviewRequired, switches: ledger.switches, needsReview };
+  // Quarantine records are only ever added. A lane's first save starts from
+  // an empty list, so the shared list is kept and new records are appended.
+  shared.quarantines = [...shared.quarantines,
+    ...ledger.quarantines.filter(entry => !shared.quarantines.some(kept => kept.service === entry.service))];
+  // The result is checked like a ledger that is read: one account per lane,
+  // no account in two lanes. A violation is never written.
+  await config.files.atomicWrite(config.ledgerPath, JSON.stringify(sharedLedger(config, shared)));
+}
+
+async function readShared(config) {
   const raw = await config.files.readText(config.ledgerPath, { optional: true, privateFile: true });
   if (raw === null) return null;
   const data = json(raw);
+  if (object(data) && data.version === 1) return migrateLedger(config, data);
+  return sharedLedger(config, data);
+}
+
+/**
+ * A single-lane ledger read with a `lanes` configuration becomes the entry of
+ * the lane with the same Keychain item. Only names, counters and times are
+ * moved; it is written in the shared form the next time the ledger is saved.
+ * An unfinished single-lane journal must be resolved first.
+ */
+async function migrateLedger(config, data) {
+  const lane = config.siblings.find(sibling => sibling.laneService === data.laneService);
+  if (!lane) fail('HUMAN_REVIEW');
+  const legacy = await config.files.readText(config.legacyJournalPath, { optional: true, privateFile: true });
+  if (legacy !== null && json(legacy)?.complete !== true) fail('HUMAN_REVIEW');
+  const accounts = object(data.accounts) ? data.accounts : {};
+  const shared = { version: 2, accounts: {}, quarantines: data.quarantines, usage: data.usage ?? {},
+    lanes: { [lane.laneId]: { laneService: data.laneService, laneAccount: data.laneAccount, updatedAt: data.updatedAt,
+      reviewRequired: data.reviewRequired, switches: data.switches,
+      needsReview: Object.keys(accounts).filter(id => object(accounts[id]) && accounts[id].needsReview === true) } } };
+  for (const [id, entry] of Object.entries(accounts)) {
+    if (!object(entry)) fail('HUMAN_REVIEW');
+    shared.accounts[id] = { owner: entry.owner === 'lane' ? `lane:${lane.laneId}` : entry.owner, generation: entry.generation,
+      sourceConsumed: entry.sourceConsumed, sourceOwner: entry.sourceOwner, sourceService: entry.sourceService, vaultService: entry.vaultService };
+  }
+  return sharedLedger(config, shared);
+}
+
+function sharedLedger(config, data) {
+  if (!object(data) || data.version !== 2 || !object(data.accounts) || !object(data.lanes)
+    || !Array.isArray(data.quarantines) || !object(data.usage)) fail('HUMAN_REVIEW');
+  const lanes = new Map(config.siblings.map(sibling => [sibling.laneId, sibling]));
+  const result = { version: 2, accounts: {}, lanes: {}, quarantines: [], usage: {} };
+  for (const [id, entry] of Object.entries(data.accounts)) {
+    const account = Object.hasOwn(config.allAccounts, id) ? config.allAccounts[id] : null;
+    if (!account || !object(entry) || typeof entry.owner !== 'string'
+      || !(entry.owner === `vault:${account.vaultService}` || (entry.owner.startsWith('lane:') && lanes.has(entry.owner.slice(5))))
+      || !Number.isSafeInteger(entry.generation) || entry.generation < 1 || entry.sourceConsumed !== true
+      || entry.sourceOwner !== 'source-consumed' || entry.sourceService !== account.sourceService
+      || entry.vaultService !== account.vaultService) fail('HUMAN_REVIEW');
+    result.accounts[id] = { owner: entry.owner, generation: entry.generation, sourceConsumed: true,
+      sourceOwner: 'source-consumed', sourceService: account.sourceService, vaultService: account.vaultService };
+  }
+  for (const [laneId, entry] of Object.entries(data.lanes)) {
+    const lane = lanes.get(laneId);
+    if (!lane || !object(entry) || entry.laneService !== lane.laneService || typeof entry.reviewRequired !== 'boolean'
+      || typeof entry.updatedAt !== 'string' || !/^[0-9TZ:.+-]{1,32}$/.test(entry.updatedAt)
+      || !lane.accountIds.includes(entry.laneAccount) || result.accounts[entry.laneAccount]?.owner !== `lane:${laneId}`
+      || !Array.isArray(entry.needsReview) || entry.needsReview.some(id => typeof id !== 'string' || !Object.hasOwn(result.accounts, id))) fail('HUMAN_REVIEW');
+    result.lanes[laneId] = { laneService: entry.laneService, laneAccount: entry.laneAccount, updatedAt: entry.updatedAt,
+      reviewRequired: entry.reviewRequired, needsReview: [...new Set(entry.needsReview)], switches: switchHistory(entry.switches) };
+  }
+  // An account is in at most one lane, and only in the lane that names it.
+  for (const [id, entry] of Object.entries(result.accounts)) {
+    if (entry.owner.startsWith('lane:') && result.lanes[entry.owner.slice(5)]?.laneAccount !== id) fail('HUMAN_REVIEW');
+  }
+  result.quarantines = quarantineList(data.quarantines);
+  for (const [id, entry] of Object.entries(data.usage)) {
+    if (!Object.hasOwn(result.accounts, id) || !object(entry) || !Number.isSafeInteger(entry.observedAt)) fail('HUMAN_REVIEW');
+    result.usage[id] = { observedAt: entry.observedAt, quota: savedQuota(entry.quota) };
+  }
+  return result;
+}
+
+function laneView(config, shared) {
+  const entry = shared?.lanes[config.laneId];
+  if (!entry) return null;
+  const view = { version: 1, laneService: entry.laneService, laneAccount: entry.laneAccount, updatedAt: entry.updatedAt,
+    reviewRequired: entry.reviewRequired, accounts: {}, quarantines: shared.quarantines.map(item => ({ ...item })),
+    usage: {}, switches: [...entry.switches] };
+  for (const id of Object.keys(config.accounts)) {
+    const account = shared.accounts[id];
+    if (!account) continue;
+    view.accounts[id] = { owner: account.owner === `lane:${config.laneId}` ? 'lane' : `vault:${account.vaultService}`,
+      generation: account.generation, sourceConsumed: true, sourceOwner: 'source-consumed',
+      needsReview: entry.needsReview.includes(id), sourceService: account.sourceService, vaultService: account.vaultService };
+    if (shared.usage[id]) view.usage[id] = { ...shared.usage[id] };
+  }
+  return view;
+}
+
+/**
+ * Accounts this lane must not take: each other lane's account, the accounts
+ * that lane has marked for review, the starting account of a lane that was
+ * never imported (it is still in that lane), and the account named by an
+ * unfinished operation of another lane. An unreadable journal of another
+ * lane makes all of that lane's accounts busy. Read under the state lock
+ * before a lane is written, so two lanes never take the same account.
+ */
+async function busyAccounts(config) {
+  const busy = new Set();
+  if (!config.multi) return busy;
+  const shared = await readShared(config);
+  // This lane's own account is never busy because of another lane's marks.
+  const own = shared?.lanes[config.laneId]?.laneAccount;
+  for (const sibling of config.siblings) {
+    if (sibling.laneId === config.laneId) continue;
+    const entry = shared?.lanes[sibling.laneId];
+    if (entry) {
+      busy.add(entry.laneAccount);
+      for (const id of entry.needsReview) if (id !== own) busy.add(id);
+    } else busy.add(sibling.initialAccount);
+    let journal = null;
+    try {
+      const raw = await config.files.readText(sibling.journalPath, { optional: true, privateFile: true });
+      if (raw !== null) {
+        journal = json(raw);
+        if (!object(journal) || typeof journal.complete !== 'boolean' || journal.laneService !== sibling.laneService) fail('HUMAN_REVIEW');
+      }
+    } catch {
+      for (const id of sibling.accountIds) busy.add(id);
+      continue;
+    }
+    if (journal && journal.complete !== true && typeof journal.label === 'string') busy.add(journal.label);
+  }
+  return busy;
+}
+
+function quarantineList(entries) {
+  return entries.map(entry => {
+    if (!object(entry) || !QUARANTINE_PATTERN.test(entry.service) || !Number.isSafeInteger(entry.at)) fail('HUMAN_REVIEW');
+    return { service: entry.service, at: entry.at };
+  });
+}
+
+function singleLedger(config, data) {
   if (!object(data) || data.version !== 1 || data.laneService !== config.lane.service
     || !Object.hasOwn(config.accounts, data.laneAccount) || typeof data.reviewRequired !== 'boolean'
     || typeof data.updatedAt !== 'string' || !/^[0-9TZ:.+-]{1,32}$/.test(data.updatedAt)
     || !object(data.accounts) || !Array.isArray(data.quarantines)
     || (data.usage !== undefined && !object(data.usage))) fail('HUMAN_REVIEW');
   const result = { version: 1, laneService: data.laneService, laneAccount: data.laneAccount,
-    updatedAt: data.updatedAt, reviewRequired: data.reviewRequired, accounts: {}, quarantines: [], usage: {} };
+    updatedAt: data.updatedAt, reviewRequired: data.reviewRequired, accounts: {}, quarantines: [], usage: {},
+    switches: switchHistory(data.switches) };
   for (const [id, entry] of Object.entries(data.accounts)) {
     const account = config.accounts[id];
     if (!Object.hasOwn(config.accounts, id) || !account || !object(entry) || !['lane', `vault:${account.vaultService}`].includes(entry.owner)
@@ -221,10 +401,7 @@ async function readLedger(config) {
   }
   if (result.accounts[result.laneAccount]?.owner !== 'lane'
     || Object.values(result.accounts).filter(entry => entry.owner === 'lane').length !== 1) fail('HUMAN_REVIEW');
-  for (const entry of data.quarantines) {
-    if (!object(entry) || !QUARANTINE_PATTERN.test(entry.service) || !Number.isSafeInteger(entry.at)) fail('HUMAN_REVIEW');
-    result.quarantines.push({ service: entry.service, at: entry.at });
-  }
+  result.quarantines = quarantineList(data.quarantines);
   for (const [id, entry] of Object.entries(data.usage || {})) {
     if (!Object.hasOwn(result.accounts, id) || !object(entry) || !Number.isSafeInteger(entry.observedAt)) fail('HUMAN_REVIEW');
     result.usage[id] = { observedAt: entry.observedAt, quota: savedQuota(entry.quota) };
@@ -245,7 +422,7 @@ async function pending(config) {
   if (entry !== null && entry.complete !== true) fail('HUMAN_REVIEW');
 }
 
-function processAlive(pid) {
+export function processAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
 }
@@ -433,6 +610,7 @@ function lastKnownRow(id, saved, now, { modelFamily, fiveHourWindow }) {
       : scoped.some(limit => limit.utilization >= URGENCY_THRESHOLD) ? 'scoped-weekly-stop' : null;
   return {
     accountId: id, eligible: exclusionReason === null, exclusionReason, recoveryOnly: false,
+    peak: Math.max(quota.unified7d, fiveHourWindow ? fiveHour : 0, ...scoped.map(limit => limit.utilization)),
     weekly: { usedFraction: quota.unified7d, resetAt: quota.unified7dReset },
     ...(fiveHourWindow ? { fiveHour: { usedFraction: fiveHour, resetAt: fiveHour > 0 ? quota.unified5hReset : null } } : {}),
     remainingFraction, requiredPace: Math.max(0, URGENCY_THRESHOLD - quota.unified7d) / ((quota.unified7dReset - now) / 3_600_000),
@@ -446,14 +624,21 @@ function lastKnownRow(id, saved, now, { modelFamily, fiveHourWindow }) {
  * until that weekly window resets. An account with no usable reading is never
  * proposed; one at or above the 99% line is excluded.
  */
-async function propose({ config, ledger, store, now, fetchUsage }) {
+async function propose({ config, ledger, store, now, fetchUsage, busy = new Set(), threshold = null }) {
   const { order, fiveHourWindow, modelFamily } = config.selection;
   const urgency = new AccountUrgency({ mode: 'shadow', now, order, fiveHourWindow });
   const ids = Object.keys(ledger.accounts).sort();
   const usage = {};
   const observed = {};
+  const peaks = {};
   const rows = [];
   for (const id of ids) {
+    // Another lane's account is neither read nor asked about.
+    if (busy.has(id)) {
+      usage[id] = 'other-lane';
+      rows.push({ ...urgency.metrics(id, false, modelFamily, []), eligible: false, exclusionReason: 'other-lane' });
+      continue;
+    }
     let oauth = null;
     try {
       oauth = id === ledger.laneAccount
@@ -469,6 +654,7 @@ async function propose({ config, ledger, store, now, fetchUsage }) {
         const quota = applyUsagePayload(emptyQuota(), await fetchUsage(oauth.accessToken));
         urgency.observe(id, quota, 'poll');
         observed[id] = { observedAt: now(), quota: savedQuota(quota) };
+        peaks[id] = peakOf(observed[id].quota, now(), config.selection);
         usage[id] = 'observed';
         rows.push(urgency.metrics(id, false, modelFamily, quota.weeklyScoped || []));
         continue;
@@ -479,13 +665,21 @@ async function propose({ config, ledger, store, now, fetchUsage }) {
     } else usage[id] = oauth ? 'access-expired' : 'unavailable';
     // The lane account is in use, so a saved reading never speaks for it.
     const saved = id === ledger.laneAccount ? null : lastKnownRow(id, ledger.usage?.[id], now(), { modelFamily, fiveHourWindow });
-    if (saved) { usage[id] = 'last-known'; rows.push(saved); }
+    if (saved) { usage[id] = 'last-known'; peaks[id] = saved.peak; rows.push(saved); }
     else rows.push(urgency.metrics(id, false, modelFamily, []));
+  }
+  // The watch's threshold also applies to the accounts it may move to.
+  if (threshold !== null) {
+    for (const row of rows) {
+      if (row.eligible && Number.isFinite(peaks[row.accountId]) && peaks[row.accountId] >= threshold) {
+        row.eligible = false; row.exclusionReason = 'threshold';
+      }
+    }
   }
   const ranked = urgency.rank(rows);
   const proposed = ranked[0]?.accountId ?? null;
   return {
-    current: ledger.laneAccount, proposed, order: urgency.order, modelFamily: modelFamily ?? 'other', observed,
+    current: ledger.laneAccount, proposed, order: urgency.order, modelFamily: modelFamily ?? 'other', observed, peaks,
     switchNeeded: proposed !== null && proposed !== ledger.laneAccount,
     accounts: rows.map(row => ({ account: row.accountId, usage: usage[row.accountId],
       ...(usage[row.accountId] === 'last-known' ? { observedAt: ledger.usage[row.accountId].observedAt } : {}),
@@ -495,7 +689,41 @@ async function propose({ config, ledger, store, now, fetchUsage }) {
   };
 }
 
-const publicProposal = ({ observed: _observed, ...proposal }) => proposal;
+const publicProposal = ({ observed: _observed, peaks: _peaks, ...proposal }) => proposal;
+
+const rounded = value => (Number.isFinite(value) ? Math.round(value * 100) / 100 : null);
+
+// The highest use among the windows that count: the common weekly window,
+// the five-hour window (with selection.fiveHourWindow) and the weekly window
+// of selection.modelFamily. Windows that have reset do not count.
+function peakOf(quota, now, { fiveHourWindow, modelFamily }) {
+  if (!quota || !Number.isFinite(quota.unified7d)) return null;
+  const used = [quota.unified7d];
+  if (fiveHourWindow && Number.isFinite(quota.unified5h) && Number.isFinite(quota.unified5hReset) && quota.unified5hReset > now) used.push(quota.unified5h);
+  for (const limit of quota.weeklyScoped) {
+    if (Number.isFinite(limit.utilization) && Number.isFinite(limit.resetAt) && limit.resetAt > now
+      && scopeMatchesModelFamily(limit, modelFamily, true)) used.push(limit.utilization);
+  }
+  return Math.max(...used);
+}
+
+/**
+ * What one watch cycle does for a lane: stay while the lane account is below
+ * the threshold or its use cannot be read; otherwise move to the proposal,
+ * unless the lane switched less than `minDwellMs` ago, has reached
+ * `maxSwitchesPerHour`, or nothing can be proposed.
+ */
+function decide(proposal, ledger, policy, now) {
+  const used = proposal.peaks[ledger.laneAccount] ?? null;
+  const base = { from: ledger.laneAccount, used: rounded(used) };
+  if (used === null) return { ...base, decision: 'usage-unavailable' };
+  if (used < policy.threshold) return { ...base, decision: 'below-threshold' };
+  const last = ledger.switches.at(-1);
+  if (last !== undefined && now - last < policy.minDwellMs) return { ...base, decision: 'dwell' };
+  if (ledger.switches.filter(at => now - at < HOUR_MS).length >= policy.maxSwitchesPerHour) return { ...base, decision: 'hourly-limit' };
+  if (proposal.proposed === null || proposal.proposed === ledger.laneAccount) return { ...base, decision: 'no-candidate' };
+  return { ...base, decision: 'switch', account: proposal.proposed };
+}
 
 /**
  * Seat swap: move per-account copies in and out of the official client's own
@@ -505,15 +733,37 @@ const publicProposal = ({ observed: _observed, ...proposal }) => proposal;
  * is created, no value is read and no file is written.
  */
 export async function runSeatOperation({ configPath, env = process.env, command, label, apply = false, auto = false,
-  storeFactory, now = Date.now, sleep = setTimeout, fs, testTiming, home, readSettings, fetchUsage, fetchProfile,
-  signals = process } = {}) {
+  laneId, watchCycle = false, storeFactory, now = Date.now, sleep = setTimeout, fs, testTiming, home, readSettings,
+  fetchUsage, fetchProfile, signals = process } = {}) {
   try {
     // Injection points that loosen safety exist only for the in-memory store.
     if ((testTiming !== undefined || home !== undefined) && typeof storeFactory !== 'function') fail('INVALID_CONFIG');
     if (!COMMANDS.includes(command) || (command === 'switch' && auto === (label !== undefined))
       || (command !== 'switch' && auto) || (['status', 'next'].includes(command) && label !== undefined)
-      || (['import', 'resolve'].includes(command) && label === undefined)) fail('INVALID_COMMAND');
-    const config = await loadSeatConfig(configPath, env, { fs, home });
+      || (['import', 'resolve'].includes(command) && label === undefined)
+      || (laneId !== undefined && typeof laneId !== 'string')
+      || (watchCycle && !(apply && (command === 'next' || auto)))) fail('INVALID_COMMAND');
+    const lanes = await loadSeatLanes(configPath, env, { fs, home });
+    if (laneId !== undefined && !lanes.some(lane => lane.laneId === laneId)) fail('INVALID_COMMAND');
+    const options = { env, command, label, apply, auto, watchCycle, storeFactory, now, sleep, testTiming, readSettings,
+      fetchUsage, fetchProfile, signals };
+    // `status` without --lane describes every lane; everything else needs
+    // one lane when there are several.
+    if (laneId === undefined && lanes.length > 1) {
+      if (command !== 'status') fail('LANE_REQUIRED');
+      const results = [];
+      for (const config of lanes) results.push({ laneId: config.laneId, ...await laneOperation(config, options) });
+      return { status: 'lanes', lanes: results };
+    }
+    const config = laneId === undefined ? lanes[0] : lanes.find(lane => lane.laneId === laneId);
+    const result = await laneOperation(config, options);
+    return config.multi ? { laneId: config.laneId, ...result } : result;
+  } catch (error) { throw safeError(error); }
+}
+
+async function laneOperation(config, { env, command, label, apply, auto, watchCycle, storeFactory, now, sleep, testTiming,
+  readSettings, fetchUsage, fetchProfile, signals }) {
+  try {
     const timing = { marginMs: config.marginMs, watchMs: config.watchMs, pollMs: config.pollMs, ...testTiming };
     if (![timing.marginMs, timing.watchMs, timing.pollMs].every(value => Number.isSafeInteger(value) && value > 0)
       || timing.pollMs > timing.watchMs || timing.watchMs >= timing.marginMs) fail('INVALID_CONFIG');
@@ -521,7 +771,8 @@ export async function runSeatOperation({ configPath, env = process.env, command,
     if (label !== undefined && !Object.hasOwn(config.accounts, label)) fail('INVALID_COMMAND');
     const usageRequest = network(fetchUsage, defaultFetchUsage);
     const profileRequest = network(fetchProfile, defaultFetchProfile);
-    const proxyEnv = await detectProxyEnv(config.lane, env, readSettings ? { readFile: readSettings } : {});
+    const readProxyEnv = () => detectProxyEnv(config.lane, env, readSettings ? { readFile: readSettings } : {});
+    const proxyEnv = await readProxyEnv();
     const openStore = () => {
       const store = storeFactory ? storeFactory(config) : new MacOSStore(config);
       if (testTiming !== undefined && !(store instanceof MemoryStore)) fail('INVALID_CONFIG');
@@ -529,6 +780,8 @@ export async function runSeatOperation({ configPath, env = process.env, command,
     };
 
     if (command === 'status') return await status({ config, openStore, proxyEnv, now });
+    const policy = watchCycle ? config.auto : null;
+    if (watchCycle && !policy?.enabled) fail('DISABLED');
 
     if (command === 'resolve') {
       // Resolve is for a stopped state: it reads the ledger structure but not
@@ -545,23 +798,31 @@ export async function runSeatOperation({ configPath, env = process.env, command,
           ...(auto ? { auto: true } : {}), steps: planFor(command, auto), proxyEnv };
       }
     }
-    // The official client bypasses its stored login while an override is set,
-    // so moving that login would change nothing it uses.
-    if (['import', 'switch'].includes(command) && proxyEnv.active) fail('PROXY_ENV_ACTIVE');
+    // With an override in the lane's settings.json or in the environment, the
+    // official client still uses this lane's stored login for its own requests
+    // (usage, profile, connectors), but inference goes through the override:
+    // the proxy replaces the credential. That login is the person's own,
+    // shared with the proxy, so moving another account into it would not
+    // change the account used for inference; it would only overwrite the
+    // person's login. Every command that writes, and `next`, refuses.
+    if (proxyEnv.active) fail('PROXY_ENV_ACTIVE');
     const store = openStore();
 
     let ledger = await readLedger(config);
     let proposal = null;
-    if (command === 'next' || auto) {
+    if (command === 'next') {
       if (!ledger) fail('INITIAL_IMPORT_REQUIRED');
       if (await fileInfo(config.lockPath, { optional: true })) fail('LOCKED');
-      proposal = await propose({ config, ledger, store, now, fetchUsage: usageRequest });
+      proposal = await propose({ config, ledger, store, now, fetchUsage: usageRequest, busy: await busyAccounts(config),
+        threshold: policy?.threshold ?? null });
       await pending(config);
       if (!isDeepStrictEqual(ledger, await readLedger(config))) fail('LANE_CONFLICT');
+      if (policy) {
+        const decision = decide(proposal, ledger, policy, now());
+        return { ...decision, status: decision.decision === 'switch' ? 'would-switch' : decision.decision, ...publicProposal(proposal) };
+      }
       if (proposal.proposed === null) return { status: 'no-candidate', ...publicProposal(proposal) };
-      if (command === 'next') return { status: 'proposal', ...publicProposal(proposal) };
-      if (!proposal.switchNeeded) return { status: 'unchanged', ...publicProposal(proposal) };
-      label = proposal.proposed;
+      return { status: 'proposal', ...publicProposal(proposal) };
     }
 
     // Only a lock whose process is gone is removed, and only by resolve.
@@ -578,6 +839,25 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       if (command !== 'resolve') await pending(config);
       ledger = await readLedger(config);
       if (command !== 'resolve' && ledger?.reviewRequired) fail('HUMAN_REVIEW');
+      // Checked again under the lock: an override may have appeared since.
+      if ((await readProxyEnv()).active) fail('PROXY_ENV_ACTIVE');
+      // Chosen under the lock, so two lanes can never pick the same account.
+      const busy = await busyAccounts(config);
+      let decision = null;
+      if (auto) {
+        if (!ledger) fail('INITIAL_IMPORT_REQUIRED');
+        proposal = await propose({ config, ledger, store, now, fetchUsage: usageRequest, busy, threshold: policy?.threshold ?? null });
+        if (policy) {
+          decision = decide(proposal, ledger, policy, now());
+          if (decision.decision !== 'switch') return { ...decision, status: decision.decision, ...publicProposal(proposal) };
+          label = decision.account;
+        } else {
+          if (proposal.proposed === null) return { status: 'no-candidate', ...publicProposal(proposal) };
+          if (!proposal.switchNeeded) return { status: 'unchanged', ...publicProposal(proposal) };
+          label = proposal.proposed;
+        }
+      }
+      if (busy.has(label)) fail('ACCOUNT_BUSY');
       const operationId = randomUUID();
       const journal = async (stage, complete = false) => {
         if (!complete) stopIfInterrupted();
@@ -588,10 +868,10 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       };
       const log = async event => {
         const previous = await readText(config.logPath, { optional: true, privateFile: true }) || '';
-        const lines = (previous + JSON.stringify({ event, at: now(), label }) + '\n').split('\n').filter(Boolean);
+        const lines = (previous + JSON.stringify({ event, at: now(), label, ...(config.multi ? { lane: config.laneId } : {}) }) + '\n').split('\n').filter(Boolean);
         await atomicWrite(config.logPath, lines.slice(-LOG_MAX_LINES).join('\n') + '\n');
       };
-      const saveLedger = () => atomicWrite(config.ledgerPath, JSON.stringify(ledger));
+      const saveLedger = () => writeLedger(config, ledger);
       const finish = async () => { await journal('finish'); await log('completed'); await journal('finish', true); };
       const readMetadata = path => readText(path, { maxBytes: METADATA_MAX_BYTES });
       const verifiedWrite = async (service, value) => {
@@ -670,6 +950,8 @@ export async function runSeatOperation({ configPath, env = process.env, command,
         ledger.laneAccount = label; ledger.updatedAt = lane.updatedAt; ledger.reviewRequired = false;
         delete ledger.usage[label];
         await saveLedger(); await log('resolved'); await finish();
+        // A person has looked at the lane: the watch may take it up again.
+        await config.files.unlink(config.watchStopPath).catch(error => { if (error?.code !== 'ENOENT') throw error; });
         return { status: 'resolved', label, displayReplaced: !displayMatches };
       }
 
@@ -677,6 +959,8 @@ export async function runSeatOperation({ configPath, env = process.env, command,
         // Everything that only reads comes before the first journal entry, so
         // a refusal here leaves nothing to review.
         if (ledger?.accounts[label]?.sourceConsumed) fail('SOURCE_CONSUMED');
+        // An account whose source is another lane is imported through that lane.
+        if (account.sourceMetadataPath === null) fail('ACCOUNT_BUSY');
         if (!ledger && label !== config.initialAccount) fail('INITIAL_IMPORT_REQUIRED');
         if (ledger) {
           // The lane must still hold what the ledger's lane account has in the
@@ -884,6 +1168,7 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       ledger.accounts[outgoingLabel].generation++;
       ledger.accounts[label].owner = 'lane'; ledger.accounts[label].generation++;
       ledger.laneAccount = label; ledger.updatedAt = final.updatedAt;
+      ledger.switches = [...ledger.switches, now()].slice(-MAX_SWITCH_HISTORY);
       // A saved reading belongs to an account in the vault only: the one that
       // enters the lane loses it, and the one that leaves keeps a reading only
       // if one was taken now.
@@ -891,12 +1176,32 @@ export async function runSeatOperation({ configPath, env = process.env, command,
       if (outgoingUsage) ledger.usage[outgoingLabel] = outgoingUsage;
       else delete ledger.usage[outgoingLabel];
       await saveLedger(); await finish();
-      return { status: 'switched', label, verified: true, observed: true, ...(proposal ? { from: proposal.current, auto: true } : {}) };
+      return { status: 'switched', label, verified: true, observed: true, ...(proposal ? { from: proposal.current, auto: true } : {}),
+        ...(decision ? { decision: 'switch', used: decision.used } : {}) };
     } finally {
       signals.off?.('SIGINT', onSignal); signals.off?.('SIGTERM', onSignal);
       try { if (displayHold) await displayHold.release({ quiet: true }); } finally { await release(); }
     }
   } catch (error) { throw safeError(error); }
+}
+
+/**
+ * Why `seat watch` stopped switching this lane (a fixed code and a time), or
+ * null. An unreadable record counts as a stop. `resolve` removes it.
+ */
+export async function readWatchStop(config) {
+  let raw;
+  try { raw = await config.files.readText(config.watchStopPath, { optional: true, privateFile: true }); } catch {
+    return { code: 'UNREADABLE', at: null };
+  }
+  if (raw === null) return null;
+  try {
+    const entry = JSON.parse(raw);
+    if (object(entry) && typeof entry.code === 'string' && /^[A-Z_]{1,32}$/.test(entry.code)) {
+      return { code: entry.code, at: Number.isSafeInteger(entry.at) ? entry.at : null };
+    }
+  } catch {}
+  return { code: 'UNREADABLE', at: null };
 }
 
 /**
@@ -942,7 +1247,8 @@ async function status({ config, openStore, proxyEnv, now }) {
     items.push({ service, ...await attributes(store, service) });
   }
   const laneTimestampMismatch = ledger !== null && (!items[0].exists || items[0].updatedAt !== ledger.updatedAt);
-  const base = { authMode: config.authMode, lane: { service: config.lane.service, official: true }, items, laneTimestampMismatch, proxyEnv };
+  const base = { authMode: config.authMode, lane: { service: config.lane.service, official: true }, items, laneTimestampMismatch, proxyEnv,
+    auto: config.auto?.enabled === true, watchStop: await readWatchStop(config) };
   if (reasons.length > 0) {
     return { status: 'blocked', reasons, journal, lock: publicLock(held), displayLock: displayLockState,
       laneAccount: ledger?.laneAccount ?? null, reviewRequired: ledger?.reviewRequired ?? null,

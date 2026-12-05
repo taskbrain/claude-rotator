@@ -1440,10 +1440,14 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 Claude Code をプロキシ経由にせず、公式のログインの保存先（ログイン Keychain の `Claude Code-credentials`〈`CLAUDE_CONFIG_DIR` 指定時は接尾辞つきの名前〉と `.claude.json` の `oauthAccount`）を口座ごとの控えと入れ替えて、起動中・新規の `claude` を公式の接続のまま別の口座へ切り替えます。
 
 - 有効にするには、別の設定ファイル（`--config <path>` か `CLAUDE_ROTATOR_SEAT_CONFIG`）に `"authMode": "seat-swap"` を書きます。プロキシの `config.json` は読みも書きもしません。
-- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next | resolve --lane-account <id>`。`--apply` を付けない限り計画を表示するだけで、Keychain の値の読取・書込やファイルの書込をしません。
+- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next | resolve --lane-account <id> | watch [--once]`。`--apply` を付けない限り計画を表示するだけで、Keychain の値の読取・書込やファイルの書込をしません（`watch` だけは `--apply` が無くても保存されたログインを読んで使用量を取得し、何をするかを表示します。書込はしません）。
 - 公式クライアントが更新したログインは、新しいトークンでプロフィールを問い合わせて口座が一致したときだけ、その口座の控えへ書き戻します。止まったときは `seat status` が状況を示し、確かめた後に `seat resolve` で戻せます。
 - 口座の控えは `claude-rotator-seat:<id>` という別の名前で保存し、プロキシの口座（`claude-rotator:<id>`）とは重なりません。
-- `settings.json` や環境に `ANTHROPIC_BASE_URL` などの上書きがある間は、公式のログインが使われないため `import`・`switch` を拒否します（値は表示しません）。
+- `settings.json` や環境に `ANTHROPIC_BASE_URL` などの上書きがあるレーンでは、`import`・`switch`・`next`・`resolve`・`watch` を `PROXY_ENV_ACTIVE` で拒否します（値は表示しません）。`ANTHROPIC_BASE_URL` だけでも、クライアントは保存されたログインを自分の通信（使用量・プロフィール・コネクタなど）に使いますが、推論はプロキシが資格情報を差し替えます。そのレーンのログインは本人がプロキシと一緒に使っているものなので、入れ替えても推論の口座は変わらず、本人のログインを上書きするだけになるためです。プロキシを残したまま使うときは、上書きの無い別の `CLAUDE_CONFIG_DIR` のレーンを seat swap に使います（手順は設計書の「Running seat swap next to the proxy」）。
+- **同じログインを2か所に置かないでください。** プロキシと seat swap、seat swap の口座どうし、取り込んだ後の取込元のフォルダのどれかで同じログインを共有すると、どちらかの更新で他方が無効になります。取り込んだ後は、取込元のフォルダで Claude Code を起動しないでください。
+- `seat watch` は、レーンの設定に `"auto": { "enabled": true }` があるときだけ、そのレーンの口座の使用量を `pollMs`（既定5分）ごとに読み、しきい値（`auto.threshold`、既定で上限の99%）に達したら `switch --auto` と同じ選び方と安全策で次の口座へ切り替えます。しきい値以上の口座へは移らず、候補が無ければ切り替えません。最低滞在時間・1時間あたりの上限・失敗後の待ちがあり、人が確かめる必要がある状態になったレーンは `seat resolve` まで止めます（ほかのレーンは続けます）。トークンの更新はしません。
+- 1つの設定に `lanes` で複数のレーンを書けます。口座は `accounts` に1回だけ書き、レーンごとに使ってよい口座を並べます。同じ口座が同時に2つのレーンに入ることはありません。レーンが2つ以上あるときは、`status`・`watch` 以外に `--lane <id>` が要ります。
+- Remote Control は seat swap のレーン（上書きなし）では使えます。切替後に開いている接続がどうなるかは確かめていないため、Remote Control を使うレーンは `auto.enabled: false` にするか、切替後に接続し直してください。
 - `next` はプロキシと同じ順序の規則（週の枠のリセットが近い順など）で次の口座を提案し、上限に近い口座や使用量の分からない口座は提案しません。
 
 設定・切替の手順・移行と切り戻し・残るリスクは [docs/design/seat-swap.md](docs/design/seat-swap.md)（英語）にあります。
@@ -2988,10 +2992,14 @@ Off by default and macOS only. The proxy mode is unchanged.
 Instead of routing Claude Code through the proxy, seat swap moves per-account copies in and out of the official client's own login (the login Keychain item `Claude Code-credentials`, or its suffixed name under `CLAUDE_CONFIG_DIR`, and `oauthAccount` in `.claude.json`), so running and new `claude` sessions switch accounts while staying on the official connection.
 
 - Enable it with a separate config file (`--config <path>` or `CLAUDE_ROTATOR_SEAT_CONFIG`) that sets `"authMode": "seat-swap"`. The proxy's `config.json` is never read or written.
-- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next | resolve --lane-account <id>`. Without `--apply` it only prints a plan: no Keychain value is read or written and no file is written.
+- `claude-rotator seat status | import --account <id> | switch --to <id> | switch --auto | next | resolve --lane-account <id> | watch [--once]`. Without `--apply` it only prints a plan: no Keychain value is read or written and no file is written (`watch` is the exception: without `--apply` it still reads the stored logins to fetch usage, and prints what it would do without writing).
 - A login the official client refreshed is saved back to an account only after the profile endpoint, asked with the new token, confirms that account. After a stop, `seat status` describes the state and `seat resolve` restores it once you have checked it.
 - Per-account copies are stored as `claude-rotator-seat:<id>` and never share a name with the proxy's accounts (`claude-rotator:<id>`).
-- While `settings.json` or the environment sets an override such as `ANTHROPIC_BASE_URL`, the official login is not used, so `import` and `switch` refuse (values are never shown).
+- In a lane whose `settings.json` or environment sets an override such as `ANTHROPIC_BASE_URL`, `import`, `switch`, `next`, `resolve` and `watch` refuse with `PROXY_ENV_ACTIVE` (values are never shown). With only `ANTHROPIC_BASE_URL`, the client still uses its stored login for its own requests (usage, profile, connectors), but the proxy replaces the credential for inference. That login is your own, used together with the proxy, so moving another account into it would not change the account used for inference; it would only overwrite your login. To keep the proxy, give seat swap a separate `CLAUDE_CONFIG_DIR` lane without the override (see "Running seat swap next to the proxy" in the design document).
+- **Never keep the same login in two places.** If the proxy and seat swap, two seat swap accounts, or an account and the directory it was imported from share a login, a refresh by one invalidates the other. Do not start Claude Code again in a directory an account was imported from.
+- `seat watch` watches only lanes with `"auto": { "enabled": true }`: every `pollMs` (default 5 minutes) it reads the lane account's usage and, at the threshold (`auto.threshold`, default and maximum the 99% line), switches to the next account the way `switch --auto` does, with the same checks. It never moves to an account at or above the threshold and stays put when there is no candidate. A minimum stay, an hourly cap and a back-off after failures apply; a lane that needs a person is stopped until `seat resolve` while other lanes go on. It never refreshes a token.
+- One configuration can list several lanes in `lanes`. Accounts are defined once in `accounts`, each lane lists the accounts it may use, and an account is never in two lanes at once. With more than one lane, every command but `status` and `watch` needs `--lane <id>`.
+- Remote Control works in a seat swap lane (no override). What happens to an open connection after a switch has not been verified: keep `auto.enabled: false` for a lane you use with Remote Control, or reconnect after a switch.
 - `next` proposes the next account with the proxy's own ordering (earliest weekly reset first, and so on) and never proposes an account near its limit or with unknown usage.
 
 Configuration, the switch sequence, migration, rollback and the remaining risks are described in [docs/design/seat-swap.md](docs/design/seat-swap.md).
