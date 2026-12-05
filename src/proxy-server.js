@@ -35,6 +35,7 @@ import { createNativeClaudeRefresher } from './native-claude-refresher.js';
 import { createRefreshLogFields } from './refresh-log-fields.js';
 import { isFableScopeIdentity, parseRateLimitHeaders, scopeMatchesModelFamily } from './quota.js';
 import { createQuotaShapeObserver } from './quota-shape-observer.js';
+import { requestBodyFacts } from './request-body-facts.js';
 import { duplicateRefreshTokenAccountIds } from './secret-store.js';
 // 観測整備（PR #42）が sticky から切り出した純関数。実装は `./session-key.js` の
 // 1箇所にあり、`./session-affinity.js` はそれを再 export しているだけである。
@@ -51,7 +52,6 @@ import {
   observationLogFields,
   parseUsageObservation,
   requestClassFromHeader,
-  requestEffortFromBody,
   upstreamAcceptEncoding,
 } from './usage-observation.js';
 import { buildUsageEvent, createUsageEventWriter, usageFromObservation } from './usage-events.js';
@@ -2140,12 +2140,8 @@ function positiveTimeoutOrDefault(value, fallback) {
 
 // `fableCompat` is the ledger's `fableQuotaCompat` reading.
 function requestModelFamily(body, fableCompat = false) {
-  try {
-    const model = JSON.parse(body.toString('utf8'))?.model;
-    return isCanonicalFableModelId(model) || (fableCompat === true && isFableQuotaCompatModelId(model)) ? 'fable' : null;
-  } catch {
-    return null;
-  }
+  const { model } = requestBodyFacts(body);
+  return isCanonicalFableModelId(model) || (fableCompat === true && isFableQuotaCompatModelId(model)) ? 'fable' : null;
 }
 
 // With `fableQuotaCompat` on, later Fable 5 point releases (`claude-fable-5-2`,
@@ -2653,15 +2649,10 @@ function awaitQuotaGrace(req, res, waitMs) {
 // 口座選びの系統と、proxy の行に書く深さを、本文の1回の解析から取る。
 // 系統は model だけで決め、深さの有無で変わらない。
 function routingRequestFacts(body) {
-  let parsed;
-  try {
-    parsed = JSON.parse(body.toString('utf8'));
-  } catch {
-    return { modelFamily: null, requestEffort: null };
-  }
+  const { model, requestEffort } = requestBodyFacts(body);
   return {
-    modelFamily: isFableRoutingModelId(parsed?.model) ? 'fable' : null,
-    requestEffort: requestEffortFromBody(parsed),
+    modelFamily: isFableRoutingModelId(model) ? 'fable' : null,
+    requestEffort,
   };
 }
 
@@ -5723,8 +5714,7 @@ function buildObservationLog({
   fiveHourWindow = true,
 }) {
   const quota = parseRateLimitHeaders(upstreamResponse.headers);
-  // 既定では要求本文を読まない。本文は数百 KB〜数 MB あり、JSON.parse の追加1回が
-  // 要求ごとの実コストになる。まずヘッダ付与率を測ってから有効化を決める。
+  // ログのセッション鍵は既定でヘッダから取り、設定で許可されたときだけ本文も使う。
   const sessionSource = observability.requestLog.sessionFromBody ? body : null;
   return {
     model: observation?.model ?? null,
