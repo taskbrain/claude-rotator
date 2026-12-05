@@ -828,7 +828,7 @@ scripts/cache-report.sh --by sid --json            # 機械可読。--log <path>
 ```
 
 - `requestLog.enabled`（既定 `true`）: 追記の有無。`false` にすると `proxy` 行は追記が1バイトも無い従来の形へ戻ります。**usage の集計そのものはこの設定に関係なく動きます。**
-- `requestLog.sessionFromBody`（既定 `false`）: `x-claude-code-session-id` ヘッダが無いときに、要求本文の `metadata.user_id` から session id を拾うかどうか。要求ごとに JSON 解析が1回増えるので、既定では行いません。
+- `requestLog.sessionFromBody`（既定 `false`）を `true` にすると、`x-claude-code-session-id` ヘッダから有効な値を取れないときに、要求本文の `metadata.user_id` から session id を拾ってログに使います。通常の要求では、振り分け時に保持した結果を再利用するため、本文の JSON 解析は増えません。`model` が256文字を超える場合や、本文が通常の `Buffer` でない場合など、結果を再利用できなければ、ログ用に本文を再解析することがあります。
 - `requestLog.maxBodyBytes`（既定 16 MiB・1 MiB〜64 MiB）: 解析する応答本文の上限。超えた応答は `usageParse=too-large` になります。
 - `upstream.dropUndecodableAcceptEncoding`（既定 `true`）: 下の「圧縮応答の扱い」を参照。
 - `logMaxBytes`（既定 32 MiB・1 MiB〜256 MiB）: `server.log` のローテーション閾値。
@@ -2369,6 +2369,8 @@ scripts/cache-report.sh --since 1h                 # by model (default)
 scripts/cache-report.sh --since 1d --by account    # by account ID (the email address with symbols replaced); also sid / none
 scripts/cache-report.sh --by sid --json            # machine-readable; --log <path> reads another file
 ```
+
+Set `observability.requestLog.sessionFromBody` (default `false`) to `true` to use the session ID from `metadata.user_id` in the request body for logging when `x-claude-code-session-id` provides no usable value. For ordinary requests, logging reuses the result saved during routing without parsing the body again. When the result cannot be reused, such as when `model` is longer than 256 characters or the body is not a plain `Buffer`, logging may parse the body again.
 
 Only when an upstream response carries a usage-limit grace header (`anthropic-ratelimit-unified-grace-5h-utilization` / `anthropic-ratelimit-unified-grace-7d-utilization`), five more fields are appended at the end of the proxy line: `g5h` / `g7d` (the 5-hour / 7-day grace utilization; `-` for the one that is missing), `ustat` (`anthropic-ratelimit-unified-status`), `ovs` (`anthropic-ratelimit-unified-overage-status`), and `ovu` (`anthropic-ratelimit-unified-overage-in-use`); `ustat` / `ovs` / `ovu` are `-` when their header is absent. When neither grace header is present (or neither is a number), nothing is appended and the line is byte-for-byte unchanged. Like the cache fields, they are written only while `observability.requestLog.enabled` is `true` (the default).
 
