@@ -13,6 +13,7 @@
 #   launch-subscription-via-proxy.sh login   … ログイン用に起動（BASE_URL なし）。画面で /login を本人が実行する
 #   launch-subscription-via-proxy.sh proxy [claude の引数...]   … 案④で起動（既定）
 #   launch-subscription-via-proxy.sh direct [claude の引数...]  … 比較用。BASE_URL なしで起動（試験口座の枠を直接使う）
+#   launch-subscription-via-proxy.sh standard [claude の引数...]  … 案④を普段の設定（~/.claude）で起動。ANTHROPIC_AUTH_TOKEN を空にし、/feedback を止める
 #   launch-subscription-via-proxy.sh settings-json  … proxy のときに --settings で渡す JSON を表示するだけ
 #
 # 環境変数で変えられるもの:
@@ -38,6 +39,30 @@ PROXY_URL="${CLAUDE_ROTATOR_PROXY_URL:-http://127.0.0.1:37891}"
 CLAUDE_BIN="${CLAUDE_BIN:-${HOME}/.local/bin/claude}"
 
 die() { echo "止めました: $*" >&2; exit 1; }
+
+# --- standard: 普段の設定（~/.claude）のまま案④で起動する ------------------------
+# 試験用フォルダ（CLAUDE_ROTATOR_TEST_CONFIG_DIR）の確かめは行わない。--settings を拒む確認と
+# claude の実行ファイルの確認は残す。~/.claude/settings.json は読まない・変えない
+# （Rotator 本体が ANTHROPIC_AUTH_TOKEN の有無で資格の扱いを決めているため。src/cli.js の
+# claudeLoginOverrideSource）。トークンはこのセッションの --settings の env で空にするだけ。
+if [ "${MODE}" = "standard" ]; then
+  for arg in "$@"; do
+    case "$arg" in --settings|--settings=*) die "--settings は渡せません（standard はこのスクリプトが渡します）" ;; esac
+  done
+  [ -x "${CLAUDE_BIN}" ] || die "claude が見つかりません: ${CLAUDE_BIN}"
+  command -v jq >/dev/null 2>&1 || die "jq が見つかりません（ログインの有無の確認に使います）"
+  std_email=""
+  if [ -f "${HOME}/.claude.json" ]; then
+    std_email="$(jq -r '.oauthAccount.emailAddress // empty' "${HOME}/.claude.json" 2>/dev/null || true)"
+  fi
+  [ -n "${std_email}" ] || die "~/.claude.json に claude.ai のログインがありません。先にログインしてください"
+  std_hostport="${PROXY_URL#*://}"; std_hostport="${std_hostport%%/*}"
+  nc -z -G 2 "${std_hostport%:*}" "${std_hostport##*:}" >/dev/null 2>&1 \
+    || die "プロキシが応答しません（${PROXY_URL}）。このスクリプトはプロキシを起動しません。普段の起動は command claude"
+  echo "案④（普段の設定）で起動します: ログイン ${std_email} / ANTHROPIC_AUTH_TOKEN は空 / /feedback は無効" >&2
+  exec env -u CLAUDE_CONFIG_DIR -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
+    "${CLAUDE_BIN}" --settings '{"env":{"ANTHROPIC_AUTH_TOKEN":"","DISABLE_FEEDBACK_COMMAND":"1"}}' "$@"
+fi
 
 # --- 安全確認 ---------------------------------------------------------------
 case "${CONFIG_DIR}" in
@@ -156,6 +181,18 @@ case "${MODE}" in
     fi
     echo "プロキシ            : ${PROXY_URL} → $(proxy_reachable && echo '受付中' || echo '応答なし')"
     echo "claude              : ${CLAUDE_BIN}（$("${CLAUDE_BIN}" --version 2>/dev/null | head -1)）"
+    # standard 用（普段の設定）。メールとキー名だけを見る。値は読まない
+    if [ -f "${HOME}/.claude.json" ] && command -v jq >/dev/null 2>&1; then
+      echo "standard のログイン : $(jq -r '.oauthAccount.emailAddress // "（未ログイン）"' "${HOME}/.claude.json" 2>/dev/null)（~/.claude.json）"
+    else
+      echo "standard のログイン : （~/.claude.json が無い）"
+    fi
+    if [ -f "${HOME}/.claude/settings.json" ] && command -v jq >/dev/null 2>&1 \
+      && jq -e '.env | has("ANTHROPIC_AUTH_TOKEN")' "${HOME}/.claude/settings.json" >/dev/null 2>&1; then
+      echo "settings.json       : env に ANTHROPIC_AUTH_TOKEN というキー名あり（Rotator の前提。あるのが正常）"
+    else
+      echo "settings.json       : env に ANTHROPIC_AUTH_TOKEN というキー名なし"
+    fi
     ;;
   login)
     mkdir -p "${CONFIG_DIR}"
@@ -201,6 +238,6 @@ case "${MODE}" in
     sed -n '2,/^set -euo pipefail/p' "$0" | sed -n 's/^#//p'
     ;;
   *)
-    die "使い方: $0 {check|login|proxy|direct|settings-json} [claude の引数...]"
+    die "使い方: $0 {check|login|proxy|direct|standard|settings-json} [claude の引数...]"
     ;;
 esac
