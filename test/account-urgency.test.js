@@ -1,16 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
-import { isUserTurnBoundary } from '../src/account-urgency.js';
+import { isUserTurnBoundary, URGENCY_THRESHOLD } from '../src/account-urgency.js';
 
 const HOUR = 3_600_000;
 
-function setup(mode = 'shadow', order = undefined) {
+function setup(mode = 'shadow', order = undefined, switchThreshold = undefined) {
   const clock = { ms: Date.parse('2026-10-29T07:30:00Z') };
   const logs = [];
   const manager = new AccountManager({
     accounts: ['soon', 'later', 'near-cap'].map(id => ({ id, type: 'oauth' })),
     accountUrgency: { mode, ...(order === undefined ? {} : { order }) },
+    ...(switchThreshold === undefined ? {} : { switchThreshold }),
     now: () => clock.ms,
     logger: line => logs.push(line),
   });
@@ -38,7 +39,7 @@ describe('account urgency scheduling', () => {
     assert.equal(decision.actualAccountId, 'later');
     assert.equal(decision.proposedAccountId, 'soon');
     assert.equal(decision.reason, 'required-pace');
-    assert.ok(Math.abs(section.accounts[0].requiredPace - 0.4 / 4.5) < 1e-10);
+    assert.ok(Math.abs(section.accounts[0].requiredPace - (URGENCY_THRESHOLD - 0.57) / 4.5) < 1e-10);
     assert.deepEqual(manager.exportState(), before);
     assert.ok(logs.some(line => line.includes('account_urgency ')));
   });
@@ -52,17 +53,49 @@ describe('account urgency scheduling', () => {
     }
   });
 
-  it('on ranks required pace without the 90% gate and stops at 97%', () => {
+  it('on ranks required pace without the 90% gate and stops at 99%', () => {
     const { manager, usage } = setup('on', 'required-pace');
     usage('near-cap', 0.92, 0.1);
     assert.equal(manager.selectForNewAssignment().id, 'near-cap');
-    assert.equal(manager.switchThreshold, 0.97);
-    usage('near-cap', 0.97, 0.1);
+    assert.equal(URGENCY_THRESHOLD, 0.99);
+    assert.equal(manager.switchThreshold, URGENCY_THRESHOLD);
+    usage('near-cap', URGENCY_THRESHOLD, 0.1);
     assert.equal(manager.selectForNewAssignment().id, 'soon');
-    usage('soon', 0.57, 4.5, 0.97);
+    usage('soon', 0.57, 4.5, URGENCY_THRESHOLD);
     assert.equal(manager.selectForNewAssignment().id, 'later');
-    usage('later', 0.97, 32);
-    assert.equal(manager.selectForNewAssignment(), null, 'the 97% line is never dropped');
+    usage('later', URGENCY_THRESHOLD, 32);
+    assert.equal(manager.selectForNewAssignment(), null, 'the 99% line is never dropped');
+  });
+
+  it('on still picks an account at 98% and excludes it at 99%', () => {
+    const { manager, usage } = setup('on', 'required-pace');
+    usage('soon', URGENCY_THRESHOLD, 4.5, 0.1);
+    usage('later', URGENCY_THRESHOLD, 32, 0.1);
+    usage('near-cap', 0.98, 8, 0.1);
+    assert.equal(manager.selectForNewAssignment()?.id, 'near-cap', 'a weekly reading of 98% is still chosen');
+    usage('near-cap', 0.99, 8, 0.1);
+    assert.equal(manager.selectForNewAssignment(), null);
+    const row = manager.getStatus().accountUrgency.accounts.find(account => account.accountId === 'near-cap');
+    assert.equal(row.eligible, false);
+    assert.equal(row.exclusionReason, 'weekly-stop');
+    usage('near-cap', 0.5, 8, 0.98);
+    assert.equal(manager.selectForNewAssignment()?.id, 'near-cap', 'a known five-hour reading of 98% is still chosen');
+    usage('near-cap', 0.5, 8, 0.99);
+    assert.equal(manager.selectForNewAssignment(), null);
+  });
+
+  it('on keeps a stricter configured switchThreshold of 95% instead of the 99% cap', () => {
+    const { manager, usage } = setup('on', 'required-pace', 0.95);
+    assert.equal(manager.configuredSwitchThreshold, 0.95);
+    assert.equal(manager.switchThreshold, 0.95);
+    usage('soon', URGENCY_THRESHOLD, 4.5, 0.1);
+    usage('later', URGENCY_THRESHOLD, 32, 0.1);
+    usage('near-cap', 0.94, 8, 0.1);
+    assert.equal(manager.selectForNewAssignment()?.id, 'near-cap');
+    usage('near-cap', 0.95, 8, 0.1);
+    assert.equal(manager.selectForNewAssignment(), null, 'the 95% setting wins over the 99% cap');
+    usage('near-cap', 0.98, 8, 0.1);
+    assert.equal(manager.selectForNewAssignment(), null);
   });
 
   it('uses stale evidence for recovery but excludes unknown, expired and partial observations', () => {
@@ -213,12 +246,12 @@ describe('account urgency scheduling', () => {
     assert.equal(row.unusedRisk, false);
   });
 
-  it('never reports a reserved three points after observed usage has already passed 97%', () => {
+  it('never reports a reserved point after observed usage has already passed 99%', () => {
     const { manager, clock, usage } = setup();
     clock.ms += 15 * 60_000;
-    usage('near-cap', 0.99, 7.75);
+    usage('near-cap', 0.995, 7.75);
     let row = manager.getStatus().accountUrgency.accounts.find(account => account.accountId === 'near-cap');
-    assert.ok(Math.abs(row.predictedUnusedFraction - 0.01) < 1e-10);
+    assert.ok(Math.abs(row.predictedUnusedFraction - 0.005) < 1e-10);
     clock.ms += 15 * 60_000;
     usage('near-cap', 1.01, 7.5);
     row = manager.getStatus().accountUrgency.accounts.find(account => account.accountId === 'near-cap');

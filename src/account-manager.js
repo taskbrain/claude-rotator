@@ -408,7 +408,7 @@ export class AccountManager {
   }
 
   // The saved weekly reading of an account that has no live one (as after a
-  // restart): the common weekly reset, and the room left before the 97% line
+  // restart): the common weekly reset, and the room left before the 99% line
   // on the common window and every saved weekly window for `modelFamily`
   // still in its cycle. It only places a recovery-only account among the
   // others; freshness and eligibility do not depend on it.

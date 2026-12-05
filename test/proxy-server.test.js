@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { AccountManager, familyQuotaExhaustedOnly } from '../src/account-manager.js';
+import { URGENCY_THRESHOLD } from '../src/account-urgency.js';
 import { createAlertWatch, normalizeAlertSettings } from '../src/alert-watch.js';
 import { LOCAL_GATEWAY_AUTH_TOKEN } from '../src/config.js';
 import { renderStatus } from '../src/monitor.js';
@@ -270,7 +271,7 @@ describe('account urgency turn routing', () => {
     await h.ask();
     h.manager.applyUsage('later', {
       five_hour: { utilization: 0.2, resets_at: new Date(h.clock.ms + 30_000).toISOString() },
-      seven_day: { utilization: 0.98, resets_at: new Date(h.clock.ms + 5 * 3_600_000).toISOString() },
+      seven_day: { utilization: URGENCY_THRESHOLD, resets_at: new Date(h.clock.ms + 5 * 3_600_000).toISOString() },
     });
     h.manager.applyUsage('soon', {
       five_hour: { utilization: 0.2, resets_at: new Date(h.clock.ms + 3_600_000).toISOString() },
@@ -287,7 +288,7 @@ describe('account urgency turn routing', () => {
     h.manager.applyUsage('later', { five_hour: null, seven_day: weekly(0.3) });
     assert.equal((await h.ask()).status, 200);
     h.manager.applyUsage('later', { five_hour: {
-      utilization: 0.98, resets_at: new Date(h.clock.ms + hour).toISOString(),
+      utilization: URGENCY_THRESHOLD, resets_at: new Date(h.clock.ms + hour).toISOString(),
     }, seven_day: weekly(0.31) });
     h.manager.applyUsage('later', { five_hour: null, seven_day: weekly(0.32) });
     h.manager.applyUsage('soon', { five_hour: null, seven_day: weekly(0.4) });
@@ -296,7 +297,7 @@ describe('account urgency turn routing', () => {
     assert.equal(h.manager.canSendWithUrgency(h.manager.find('later')), false);
     h.clock.ms += hour;
     h.manager.applyUsage('later', { five_hour: null, seven_day: weekly(0.33) });
-    h.manager.applyUsage('soon', { five_hour: null, seven_day: weekly(0.97) });
+    h.manager.applyUsage('soon', { five_hour: null, seven_day: weekly(URGENCY_THRESHOLD) });
     assert.equal((await h.ask()).status, 200);
     assert.deepEqual(h.seen, ['later', 'soon', 'later']);
   });
@@ -305,7 +306,7 @@ describe('account urgency turn routing', () => {
     const h = await startUrgency('on');
     const week = used => ({ utilization: used, resets_at: new Date(h.clock.ms + 24 * 3_600_000).toISOString() });
     h.manager.applyUsage('later', { five_hour: null, seven_day: week(0.3), scoped_weekly: [
-      { key: 'fable', label: 'Fable', ...week(0.97) },
+      { key: 'fable', label: 'Fable', ...week(URGENCY_THRESHOLD) },
     ] });
     h.manager.applyUsage('soon', { five_hour: null, seven_day: week(0.4) });
     assert.equal((await h.ask()).status, 200);

@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 
 import { AccountManager } from '../src/account-manager.js';
+import { URGENCY_THRESHOLD } from '../src/account-urgency.js';
 import { fiveHourWindowSetting } from '../src/config.js';
 import { renderStatus } from '../src/monitor.js';
 import { createProxyServer } from '../src/proxy-server.js';
@@ -302,11 +303,11 @@ describe('five-hour window off', () => {
 });
 
 describe('five-hour window on', () => {
-  it('excludes a 98% reading, keeps an unknown window, and returns the account after the reset', () => {
+  it('excludes a 99% reading, keeps an unknown window, and returns the account after the reset', () => {
     const clock = { ms: START };
     for (const fiveHourWindow of [undefined, ON]) {
       const { manager } = ledger({ fiveHourWindow, urgency: 'on', clock });
-      manager.applyUsage('sample-a', weekAndFive(clock, 0.5, 30, 0.98));
+      manager.applyUsage('sample-a', weekAndFive(clock, 0.5, 30, URGENCY_THRESHOLD));
       manager.applyUsage('sample-b', weekAndFive(clock, 0.4, 40));
       const row = id => manager.getStatus().accountUrgency.accounts.find(entry => entry.accountId === id);
       assert.equal(row('sample-a').exclusionReason, 'five-hour-stop');
@@ -887,8 +888,8 @@ describe('a five-hour rejection hold against the other ledger states', () => {
     'a weekly reading turned explicit null': manager => {
       manager.applyUsage('sample-b', { seven_day: null });
     },
-    'a week at 98% (the 97% stop)': manager => {
-      manager.applyUsage('sample-b', { seven_day: { utilization: 0.98, resets_at: iso(START + 48 * HOUR) } });
+    'a week at 99% (the 99% stop)': manager => {
+      manager.applyUsage('sample-b', { seven_day: { utilization: URGENCY_THRESHOLD, resets_at: iso(START + 48 * HOUR) } });
     },
   };
   for (const [label, spoil] of Object.entries(unpickable)) {

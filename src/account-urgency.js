@@ -8,14 +8,20 @@ const LIMIT = 50;
 const LOG_REASONS = new Set(['required-pace', 'reset-first', 'reset-order', 'no-known-candidate', 'no-unused-risk', 'within-turn',
   'request-in-flight', 'binding-cooldown', 'current-unknown-or-unavailable', 'pace-hysteresis', 'unused-before-reset']);
 const fingerprint = id => typeof id === 'string' ? createHash('sha256').update(id).digest('hex').slice(0, 12) : null;
-export const URGENCY_THRESHOLD = 0.97;
-// An account with less than this left before the 97% line (on any weekly
+// The switch cap. With accountUrgency on, an account whose weekly (common or
+// applicable model-specific) or known five-hour usage has reached this
+// fraction is not chosen; the quota-recovery checks (accountUrgency or
+// planQuota on) and seat selection use the same line. A stricter (lower)
+// switchThreshold still wins: the effective cap is
+// min(URGENCY_THRESHOLD, switchThreshold).
+export const URGENCY_THRESHOLD = 0.99;
+// An account with less than this left before the 99% line (on any weekly
 // window that applies to the request) ranks after every account with more.
 const LOW_REMAINING = 0.10;
 // With the five-hour window on, a known five-hour reading at or above this
 // also ranks the account after those with room.
 const FIVE_HOUR_LOW = 0.90;
-// Remaining fractions are differences of decimal fractions (0.97 - 0.87 is
+// Remaining fractions are differences of decimal fractions (0.99 - 0.89 is
 // 0.0999...), so the 10-point line is compared with this tolerance.
 const FRACTION_EPSILON = 1e-9;
 const URGENCY_ORDERS = ['reset-first', 'required-pace'];
@@ -199,7 +205,7 @@ export class AccountUrgency {
     const applicableScoped = scopedWeekly.filter(limit => scopeMatchesModelFamily(limit, modelFamily, true, fableCompat));
     const hoursLeft = weekly.fresh ? (weekly.resetAt - this.now()) / HOUR : null;
     const requiredPace = hoursLeft != null ? Math.max(0, URGENCY_THRESHOLD - weekly.usedFraction) / hoursLeft : null;
-    // Room left before the 97% line on the common weekly window and on every
+    // Room left before the 99% line on the common weekly window and on every
     // weekly window that applies to this request's model, whichever is least.
     // It reads the last value known even when that value is stale, so a stale
     // account still has a place among the other stale accounts.

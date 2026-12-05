@@ -1,5 +1,5 @@
 // `accountUrgency.order`. "reset-first" (the default) ranks eligible accounts
-// by tier (0: at least 10 points left before the 97% line; 1: less than that,
+// by tier (0: at least 10 points left before the 99% line; 1: less than that,
 // or with the five-hour window on a known five-hour reading of 90% or more;
 // 2: usable only to recover a stale reading), then by the common weekly reset
 // (earliest first), then by room left (most first), then by id.
@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 
 import { AccountManager } from '../src/account-manager.js';
+import { URGENCY_THRESHOLD } from '../src/account-urgency.js';
 import { createProxyServer } from '../src/proxy-server.js';
 import { MemorySecretStore } from '../src/secret-store.js';
 
@@ -26,8 +27,9 @@ afterEach(async () => {
 });
 
 // Four accounts (weekly utilization, reset in hours from START). By reset
-// they are a, b, c, d; by required pace they are the reverse, d, c, b, a.
-const FOUR = [['a', 0.44, 36.88], ['b', 0.41, 37.88], ['c', 0.26, 47.86], ['d', 0, 64.88]];
+// they are a, b, c, d; by required pace (room left before the 99% line over
+// the hours left) they are the reverse, d, c, b, a.
+const FOUR = [['a', 0.46, 36.88], ['b', 0.43, 37.88], ['c', 0.28, 47.86], ['d', 0.02, 64.88]];
 
 function ledger({ ids, mode = 'on', order, fiveHourWindow, clock, extra = {} }) {
   const logs = [];
@@ -136,7 +138,7 @@ describe('reset-first account order', () => {
     assert.equal(decision(manager).reason, 'reset-first');
     for (const [id, used] of FOUR) {
       assert.equal(row(manager, id).orderTier, 0);
-      near(row(manager, id).remainingFraction, 0.97 - used);
+      near(row(manager, id).remainingFraction, URGENCY_THRESHOLD - used);
     }
     assert.ok(row(manager, 'a').requiredPace < row(manager, 'd').requiredPace, 'required pace is still reported');
     assert.equal(manager.getActiveAccount(null, { trigger: 'request' }).id, 'a');
@@ -148,10 +150,10 @@ describe('reset-first account order', () => {
     const clock = { ms: START };
     const { manager, observe } = ledger({ ids: ['edge', 'other'], clock });
     observe('other', 0.5, START + 40 * HOUR);
-    observe('edge', 0.87, START + 2 * HOUR);
+    observe('edge', 0.89, START + 2 * HOUR);
     assert.equal(row(manager, 'edge').orderTier, 0);
     assert.deepEqual(section(manager).proposedOrder, ['edge', 'other']);
-    observe('edge', 0.871, START + 2 * HOUR);
+    observe('edge', 0.891, START + 2 * HOUR);
     assert.equal(row(manager, 'edge').orderTier, 1);
     assert.deepEqual(section(manager).proposedOrder, ['other', 'edge']);
   });
@@ -164,7 +166,7 @@ describe('reset-first account order', () => {
     observe('z', 0.5, START + 60 * HOUR);
     assert.deepEqual(section(manager).proposedOrder, ['y', 'z', 'x']);
     assert.equal(manager.selectForNewAssignment().id, 'y');
-    observe('x', 0.85, START + 2 * HOUR);
+    observe('x', 0.87, START + 2 * HOUR);
     assert.deepEqual(section(manager).proposedOrder, ['x', 'y', 'z'], 'with 12 points left it leads again');
   });
 
@@ -344,7 +346,7 @@ describe('reset-first account order', () => {
       [{ enabled: false }, 0.92, ['a', 'b', 'c', 'd']],
     ]) {
       const { manager, observe, resets, clock } = four({ fiveHourWindow });
-      observe('a', 0.44, resets.get('a'), { five_hour: { utilization: used, resets_at: new Date(clock.ms + 2 * HOUR).toISOString() } });
+      observe('a', FOUR[0][1], resets.get('a'), { five_hour: { utilization: used, resets_at: new Date(clock.ms + 2 * HOUR).toISOString() } });
       assert.deepEqual(section(manager).proposedOrder, expected, `${used} with the window ${fiveHourWindow.enabled ? 'on' : 'off'}`);
     }
     const { manager } = four({ fiveHourWindow: { enabled: true } });

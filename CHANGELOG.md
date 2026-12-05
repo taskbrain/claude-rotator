@@ -1,5 +1,12 @@
 # リリースノート
 
+## Unreleased
+
+### 口座の切替の上限を97%から99%へ
+
+- `accountUrgency.mode: "on"` で口座を選ぶとき、適用される週の枠（共通・モデル別）か既知の5時間枠の使用率が99%に達した口座を外します（これまでは97%）。`switchThreshold` に99%より低い値を書いていれば、従来どおりその値が優先されます。`accountUrgency` または `planQuota` が on のときの回復の判定（未観測の口座への1回の送信と、429 で止まった枠の見分け）も同じ上限を使います。`claude-rotator seat next`／`seat switch --auto` も99%の線で外します。
+- `reset-first` の段0と段1の境目は「99%まで10pt」（使用率89%）になります。`/internal/status` の `remainingFraction` も99%までの残りです。
+
 ## v0.5.1 — 2026-10-25
 
 比較対象: [v0.5.0 以降の変更](https://github.com/taskbrain/claude-rotator/compare/v0.5.0...v0.5.1)。`codex-rotator` の守りを足し、ログインの期限の知らせを改めた版です。

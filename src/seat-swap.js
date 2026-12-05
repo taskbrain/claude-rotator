@@ -444,7 +444,7 @@ function lastKnownRow(id, saved, now, { modelFamily, fiveHourWindow }) {
  * by the proxy's own order (account-urgency). An account whose stored access
  * token has expired is judged by the usage saved when it last left the lane,
  * until that weekly window resets. An account with no usable reading is never
- * proposed; one at or above the 97% line is excluded.
+ * proposed; one at or above the 99% line is excluded.
  */
 async function propose({ config, ledger, store, now, fetchUsage }) {
   const { order, fiveHourWindow, modelFamily } = config.selection;

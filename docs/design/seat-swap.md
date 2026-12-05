@@ -101,7 +101,7 @@ for that account's weekly and five-hour usage, and ranks the accounts with the
 proxy's own ordering (`reset-first`: the account whose weekly allowance resets
 soonest, among those with room; or `required-pace`). With
 `selection.modelFamily: "fable"`, that family's weekly limit also counts
-toward the 97% line; without it only the common windows do.
+toward the 99% line; without it only the common windows do.
 
 An account sitting in a vault item is not used by anyone, so the usage
 observed when it last left the lane still describes it. `switch` saves that
@@ -113,7 +113,7 @@ weekly window moves on by whole weeks with 0% used, a five-hour window reads
 vault. A reading is dropped when its account enters the lane (the account in
 the lane is always asked directly, never judged by a saved reading), and an
 account that leaves the lane without a fresh reading keeps none, so it is
-unknown until it is observed again. An account at or above the 97%
+unknown until it is observed again. An account at or above the 99%
 line, and an account with neither a fresh nor a saved reading, are never
 proposed. When nothing can be proposed, `next` and `switch --auto` return
 `no-candidate` (exit status 2). `switch --auto` switches to the proposal, or

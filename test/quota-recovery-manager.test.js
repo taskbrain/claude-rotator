@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
+import { URGENCY_THRESHOLD } from '../src/account-urgency.js';
 
 const START = Date.parse('2026-01-01T00:00:00Z');
 const HOUR = 3_600_000;
@@ -101,8 +102,8 @@ describe('retained scoped limits during quota recovery', () => {
     }
 
     for (const [threshold, used, allowed] of [
-      [1, 0.969, true],
-      [1, 0.97, false],
+      [1, 0.989, true],
+      [1, URGENCY_THRESHOLD, false],
       [0.9, 0.899, true],
       [0.9, 0.9, false],
     ]) {
@@ -123,7 +124,7 @@ describe('retained scoped limits during quota recovery', () => {
       it(`does not release a ${field} stop when the Fable window is updated (${policy})`, () => {
         const { manager } = setup('on', policy);
         manager.setQuotaRecoveryPersistence(true, false);
-        manager.applyUsage('sample-a', { [field]: bucket(0.97, futureReset) });
+        manager.applyUsage('sample-a', { [field]: bucket(URGENCY_THRESHOLD, futureReset) });
         manager.updateQuota('sample-a', fableHeaders(0.99));
         manager.updateQuota('sample-a', fableHeaders(0.1), { recoveryStatus: 200 });
 
@@ -310,7 +311,7 @@ describe('quota recovery admission', () => {
     it(`never probes a known ${field} stop or an authentication error`, () => {
       const { manager } = setup();
       manager.setQuotaRecoveryPersistence(true, false);
-      manager.applyUsage('sample-a', { [field]: bucket(0.97, START + HOUR) });
+      manager.applyUsage('sample-a', { [field]: bucket(URGENCY_THRESHOLD, START + HOUR) });
       assert.equal(manager.reserveQuotaRecovery(), null);
       manager.find('sample-a').quota.unified5h = null;
       manager.find('sample-a').quota.unified7d = null;
@@ -322,7 +323,7 @@ describe('quota recovery admission', () => {
   it('scopes a known Fable stop and does not apply it to other models', () => {
     const { manager } = setup();
     manager.setQuotaRecoveryPersistence(true, true);
-    manager.applyUsage('sample-a', { scoped_weekly: [{ key: 'fable', label: 'Fable', ...bucket(0.97, START + HOUR) }] });
+    manager.applyUsage('sample-a', { scoped_weekly: [{ key: 'fable', label: 'Fable', ...bucket(URGENCY_THRESHOLD, START + HOUR) }] });
     assert.equal(manager.reserveQuotaRecovery('fable'), null);
     assert.ok(manager.reserveQuotaRecovery(null));
   });
