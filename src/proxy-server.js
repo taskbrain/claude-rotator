@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isUserTurnBoundary, urgencyMode, URGENCY_THRESHOLD } from './account-urgency.js';
 
 import {
@@ -35,6 +37,7 @@ import { createNativeClaudeRefresher } from './native-claude-refresher.js';
 import { createRefreshLogFields } from './refresh-log-fields.js';
 import { isFableScopeIdentity, parseRateLimitHeaders, scopeMatchesModelFamily } from './quota.js';
 import { createQuotaShapeObserver } from './quota-shape-observer.js';
+import { requestBodyFacts } from './request-body-facts.js';
 import { duplicateRefreshTokenAccountIds } from './secret-store.js';
 // 観測整備（PR #42）が sticky から切り出した純関数。実装は `./session-key.js` の
 // 1箇所にあり、`./session-affinity.js` はそれを再 export しているだけである。
@@ -51,7 +54,6 @@ import {
   observationLogFields,
   parseUsageObservation,
   requestClassFromHeader,
-  requestEffortFromBody,
   upstreamAcceptEncoding,
 } from './usage-observation.js';
 import { buildUsageEvent, createUsageEventWriter, usageFromObservation } from './usage-events.js';
@@ -143,6 +145,8 @@ const REQUEST_PATH_LOCK_WAIT_EXPIRED = Symbol('request-path-lock-wait-expired');
 // 表そのものは persistState が走るたびに載るので、この時計は「要求の完了を待たない」
 // ための予備であり（長時間 SSE・reload 以外の掃除）、新しいファイルは作らない。
 const SESSION_AFFINITY_PERSIST_INTERVAL_MS = 5_000;
+const SESSION_VIEW_INTERVAL_MS = 3_000;
+const STATE_PERSIST_INTERVAL_MS = 5_000;
 const guardedUpstreamSockets = new WeakSet();
 
 export function createProxyServer({
@@ -178,6 +182,10 @@ export function createProxyServer({
   savedState = null,
   credentialChangedAccountIds = null,
   sessionAffinityPersistIntervalMs = SESSION_AFFINITY_PERSIST_INTERVAL_MS,
+  sessionViewWriter = null,
+  sessionViewIntervalMs = SESSION_VIEW_INTERVAL_MS,
+  sessionViewReservedPaths = [],
+  statePersistIntervalMs = STATE_PERSIST_INTERVAL_MS,
   platform = process.platform,
   serviceGeneration = null,
   // 試験用の注入口。本番は既定（DEFAULT_REQUEST_BODY_DRAIN）のまま。
@@ -315,6 +323,7 @@ export function createProxyServer({
   const duplicateRefreshAccounts = new WeakSet();
   let credentialOwnershipRestartRequired = false;
   let operationalStateCheck = Promise.resolve();
+  let operationalStateReady = false;
 
   const usageObservationTracker = createUsageObservationTracker();
   const usageRequestOptions = {
@@ -379,6 +388,12 @@ export function createProxyServer({
   // 立ち、`lastSeen` の更新では立たない。persistState が走れば下ろす。
   let affinityDirty = false;
   let affinityPersistTimer = null;
+  let stateDirty = false;
+  let statePersistTimer = null;
+  let lastStatePersistAt = -Infinity;
+  let serverClosed = false;
+  // 応答を送り終えた後も、解凍と使用量の集計が続くことがある。
+  const pendingStateRequests = new Map();
   // sid 付与率の母数。要求単位で数える——鍵を抽出できた要求 ÷ この proxy が
   // 転送した要求である。表の `summary()` はセッション単位の集計しか持たないので
   // 要求の数はここで数える。表を作り直すたびに 0 から数え直す。
@@ -396,6 +411,10 @@ export function createProxyServer({
   function scheduleAffinityPersist() {
     if (!stateWriter || !affinityPersistEnabled()) return;
     affinityDirty = true;
+    if (serverClosed) {
+      persistState();
+      return;
+    }
     if (affinityPersistTimer) return;
     affinityPersistTimer = setTimeout(() => {
       affinityPersistTimer = null;
@@ -403,6 +422,39 @@ export function createProxyServer({
     }, sessionAffinityPersistIntervalMs);
     // 保存の予約でプロセスを生かし続けない（要求が無ければ落ちてよい）。
     affinityPersistTimer.unref?.();
+  }
+  function cancelStatePersistTimer() {
+    if (!statePersistTimer) return;
+    clearTimeout(statePersistTimer);
+    statePersistTimer = null;
+  }
+  function scheduleStatePersist(delayMs) {
+    stateDirty = true;
+    if (statePersistTimer || serverClosed) return;
+    statePersistTimer = setTimeout(async () => {
+      statePersistTimer = null;
+      if (!stateDirty) return;
+      let now = lastStatePersistAt;
+      try {
+        now = accountManager.now();
+        await persistState();
+      } catch (error) {
+        retryStatePersist(now);
+        logStatePersistFailure(error);
+      }
+    }, Math.max(0, Math.min(delayMs, statePersistIntervalMs)));
+    statePersistTimer.unref?.();
+  }
+  function retryStatePersist(now) {
+    affinityDirty = affinityPersistEnabled();
+    cancelAffinityPersistTimer();
+    cancelStatePersistTimer();
+    lastStatePersistAt = now;
+    scheduleStatePersist(statePersistIntervalMs);
+  }
+  function logStatePersistFailure(error, strict = false) {
+    logger?.(strict || accountManager.quotaRecoveryEnabled()
+      ? 'quota_recovery result=persistence-failed' : `state persist failed: ${shortErrorMessage(error)}`);
   }
   let persistTail = Promise.resolve();
   function persistState({ strict = false } = {}) {
@@ -414,15 +466,32 @@ export function createProxyServer({
     // 既存の runtime-state.json へ相乗りする。新しいファイルは作らない。
     if (affinityPersistEnabled()) {
       snapshot.sessionAffinity = sessionAffinity.export();
-      affinityDirty = false;
-      cancelAffinityPersistTimer();
     }
+    affinityDirty = false;
+    cancelAffinityPersistTimer();
+    stateDirty = false;
+    cancelStatePersistTimer();
+    lastStatePersistAt = accountManager.now();
     const write = persistTail.then(() => stateWriter(snapshot));
-    persistTail = write.catch(error => {
-      logger?.(strict || accountManager.quotaRecoveryEnabled()
-        ? 'quota_recovery result=persistence-failed' : `state persist failed: ${shortErrorMessage(error)}`);
+    const settled = write.catch(error => {
+      // 後続のスナップショットがあれば、失敗した書き込みの代わりになる。
+      if (persistTail === settled) retryStatePersist(accountManager.now());
+      logStatePersistFailure(error, strict);
     });
+    persistTail = settled;
     return strict ? write : persistTail;
+  }
+  async function flushState() {
+    try {
+      const finishing = [];
+      for (const [response, pending] of pendingStateRequests) {
+        if (response.writableFinished) finishing.push(pending);
+      }
+      if (finishing.length > 0) await Promise.all(finishing);
+      await (stateDirty || affinityDirty ? persistState() : persistTail);
+    } catch {
+      // 終了処理は保存の成否にかかわらず進める。
+    }
   }
   const checkPersistedRefreshIntents = async () => {
     if (await reconcilePersistedRefreshIntents({ accountManager, secretStore, logger })) {
@@ -477,7 +546,7 @@ export function createProxyServer({
     });
   }
   operationalStateCheck = checkInitialCredentialState();
-  operationalStateCheck.catch(() => {});
+  operationalStateCheck.then(() => { operationalStateReady = true; }, () => {});
 
   // openaiBridge の設定解決結果はここでキャッシュする（起動時に1回、以後は
   // POST /internal/reload のときだけ再計算する）。毎リクエスト resolveOpenAiBridgeSettings()
@@ -567,6 +636,75 @@ export function createProxyServer({
       accountManager,
       credentialChangedAccountIds,
     });
+  }
+
+  let sessionViewTimer = null;
+  let sessionViewClosed = false;
+  let sessionViewWrite = null;
+  let sessionViewWriteFailed = false;
+
+  function stopSessionViewTimer() {
+    if (sessionViewTimer === null) return;
+    clearInterval(sessionViewTimer);
+    sessionViewTimer = null;
+  }
+
+  function configureSessionView() {
+    const { viewFile } = sessionAffinitySettings;
+    const reserved = viewFile !== null && isSessionViewReservedPath(viewFile, sessionViewReservedPaths);
+    if (viewFile === null && config.sessionAffinity?.viewFile != null) {
+      logger?.('affinity_view_file warning=invalid-path');
+    } else if (reserved) {
+      logger?.('affinity_view_file warning=reserved-path');
+    }
+    if (sessionViewClosed || !sessionViewWriter || !sessionAffinity || viewFile === null || reserved) {
+      stopSessionViewTimer();
+    } else if (sessionViewTimer === null) {
+      sessionViewTimer = setInterval(() => {
+        if (!operationalStateReady || sessionViewWrite !== null) return;
+        sessionViewWrite = writeSessionView().finally(() => { sessionViewWrite = null; });
+      }, sessionViewIntervalMs);
+      sessionViewTimer.unref?.();
+    }
+  }
+
+  async function writeSessionView() {
+    let failed = false;
+    try {
+      const { mode, viewFile } = sessionAffinitySettings;
+      const generatedAt = accountManager.now();
+      const status = accountManager.getStatus();
+      const accounts = Object.fromEntries((status.accounts || []).map(({ id, name, status, quota }) => [id, {
+        name: typeof name === 'string' && name.includes('@') ? null : name ?? null,
+        status: status ?? null,
+        quota: quota == null ? null : {
+          unified7d: quota.unified7d ?? null,
+          unified7dReset: quota.unified7dReset ?? null,
+          weeklyScoped: (quota.weeklyScoped ?? []).map(limit => ({
+            key: limit.key ?? null,
+            utilization: limit.utilization ?? null,
+            resetAt: limit.resetAt ?? null,
+          })),
+        },
+      }]));
+      const sessions = Object.fromEntries(sessionAffinity.viewEntries({ now: generatedAt, families: ['fable'] })
+        .map(({ k, ...view }) => [k, view]));
+      await sessionViewWriter(viewFile, {
+        v: 1,
+        generatedAt,
+        affinityMode: mode,
+        currentAccount: status.currentAccount ?? null,
+        accounts,
+        sessions,
+      });
+    } catch {
+      failed = true;
+    }
+    if (failed === sessionViewWriteFailed) return;
+    sessionViewWriteFailed = failed;
+    try {
+      logger?.(`session_view_file result=${failed ? 'write-failed' : 'recovered'}`);
+    } catch {}
   }
 
   // status JSON へ足す `sessionAffinity` 節。組み立てはこの1箇所だけで行い、
@@ -810,6 +948,8 @@ export function createProxyServer({
     requestArrivalOrder.set(req, ++requestArrivalCount);
     // 外側の catch から読めるよう try の前に作る。forwardWithRotation が値を入れる。
     const proxyErrorContext = { account: null, sid: null };
+    let requestState;
+    let finishStateRequest;
     // 上限を超えた要求より後に同じ接続で届いた要求（本文を読まない要求も含む）。
     if (arrivedAfterTooLarge(req)) {
       req.resume();
@@ -995,6 +1135,7 @@ export function createProxyServer({
             switchThreshold: accountManager.switchThreshold,
             logger,
           });
+          configureSessionView();
         }
         if (reloadAccountUrgency) config.accountUrgency = await reloadAccountUrgency();
         configureUrgency();
@@ -1040,6 +1181,7 @@ export function createProxyServer({
         // 表が変わった reload はここで1回だけ保存する。`on→off` では節を落とした
         // 状態で書き直すので、保存ファイルに古い表が残らない。
         if (affinityTableChanged) await persistState();
+        if (sessionViewWrite !== null) await sessionViewWrite;
         sendJson(res, 200, statusJson());
         return;
       }
@@ -1134,6 +1276,18 @@ export function createProxyServer({
       if (usagePollingEnabled(config) && !usageScheduler.hasAttempted()) {
         await usageScheduler.refreshNow();
       }
+      if (stateWriter) {
+        requestState = {
+          currentAccountId: accountManager.getCurrentAccount()?.id,
+          accountStopVersion: accountManager.accountStopVersion,
+          selectedId: null,
+          immediate: false,
+          bindingChanged: false,
+        };
+        const { promise, resolve } = Promise.withResolvers();
+        pendingStateRequests.set(res, promise);
+        finishStateRequest = resolve;
+      }
       await forwardWithRotation({
         req,
         res,
@@ -1170,9 +1324,9 @@ export function createProxyServer({
         observability: observabilitySettings,
         usageEventWriter,
         proxyErrorContext,
+        requestState,
         persistQuotaRecovery: () => persistState({ strict: true }),
       });
-      await persistState();
     } catch (error) {
       // 上限を超えた要求より後に同じ接続で届いた要求（それ自体が上限を超えたものを含む）。
       // 応答は接続とともに捨てられるので、何も返さない。
@@ -1195,12 +1349,61 @@ export function createProxyServer({
       } else {
         res.destroy(error);
       }
+    } finally {
+      if (finishStateRequest) {
+        let now = lastStatePersistAt;
+        try {
+          now = accountManager.now();
+          const delayMs = lastStatePersistAt + statePersistIntervalMs - now;
+          if (serverClosed || res.statusCode >= 400 || delayMs <= 0 || requestState.immediate
+            || requestState.accountStopVersion !== accountManager.accountStopVersion
+            || requestState.currentAccountId !== accountManager.getCurrentAccount()?.id
+            || (requestState.bindingChanged && affinityPersistEnabled())) {
+            await persistState();
+          } else {
+            scheduleStatePersist(delayMs);
+          }
+        } catch (error) {
+          retryStatePersist(now);
+          logStatePersistFailure(error);
+        } finally {
+          pendingStateRequests.delete(res);
+          finishStateRequest();
+        }
+      }
     }
   });
 
   usageScheduler.start(server);
-  server.on('close', cancelAffinityPersistTimer);
+  server.flushState = flushState;
+  server.on('listening', () => { serverClosed = false; });
+  server.on('close', () => {
+    serverClosed = true;
+    cancelAffinityPersistTimer();
+    cancelStatePersistTimer();
+  });
+  server.on('close', () => {
+    sessionViewClosed = true;
+    stopSessionViewTimer();
+  });
+  configureSessionView();
   return server;
+}
+
+export function isSessionViewReservedPath(viewFile, reservedPaths) {
+  if (reservedPaths.length === 0) return false;
+  const resolved = resolve(viewFile);
+  const location = sessionViewPathLocation(viewFile);
+  return reservedPaths.some(path => resolve(path) === resolved || sessionViewPathLocation(path) === location);
+}
+
+function sessionViewPathLocation(path) {
+  try {
+    // rename がたどるのは親ディレクトリまで。
+    return join(realpathSync.native(dirname(path)), basename(path));
+  } catch {
+    return resolve(path);
+  }
 }
 
 async function reconcilePersistedRefreshIntents({ accountManager, secretStore, logger }) {
@@ -2036,12 +2239,8 @@ function positiveTimeoutOrDefault(value, fallback) {
 
 // `fableCompat` is the ledger's `fableQuotaCompat` reading.
 function requestModelFamily(body, fableCompat = false) {
-  try {
-    const model = JSON.parse(body.toString('utf8'))?.model;
-    return isCanonicalFableModelId(model) || (fableCompat === true && isFableQuotaCompatModelId(model)) ? 'fable' : null;
-  } catch {
-    return null;
-  }
+  const { model } = requestBodyFacts(body);
+  return isCanonicalFableModelId(model) || (fableCompat === true && isFableQuotaCompatModelId(model)) ? 'fable' : null;
 }
 
 // With `fableQuotaCompat` on, later Fable 5 point releases (`claude-fable-5-2`,
@@ -2103,6 +2302,7 @@ function createSessionAffinityRequest({
   accountManager,
   affinity,
   settings,
+  requestState,
 }) {
   if (!affinity || !settings || settings.mode === 'off') return null;
   const key = sessionKeyFrom(req, body);
@@ -2124,6 +2324,13 @@ function createSessionAffinityRequest({
   };
   if (!state.pinned) return state;
 
+  const noteBinding = options => {
+    const binding = affinity.note(key, options);
+    if (requestState && (binding?.disposition === 'new' || binding?.disposition === 'switch')) {
+      requestState.bindingChanged = true;
+    }
+    return binding;
+  };
   state.recoveryAllowed = account => {
     const current = affinity.get(key, { modelFamily });
     if (!current || current.bound === account.id) return true;
@@ -2139,7 +2346,7 @@ function createSessionAffinityRequest({
     const reason = bound && bound.id !== account.id
       ? quotaRebindReason(bound, accountManager.switchThreshold, modelFamily, accountManager.now()) || 'cold_reassign'
       : null;
-    const reserved = affinity.note(key, { account: account.id, modelFamily, reason,
+    const reserved = noteBinding({ account: account.id, modelFamily, reason,
       ...(reason === 'common_exhausted' ? { evidence: commonQuotaEvidence(bound, accountManager.switchThreshold, accountManager.now()) } : {}) });
     if (!reserved || reserved.disposition === 'stale') return false;
     const alreadyHeld = state.gen !== null;
@@ -2290,7 +2497,7 @@ function createSessionAffinityRequest({
 
   if (urgencyPlan) accountManager.urgency.record('decisions', { ...urgencyPlan, actualAccountId: sendTo?.id ?? null });
   if (binding) {
-    const reserved = affinity.note(key, { account: binding.id, modelFamily, reason, evidence });
+    const reserved = noteBinding({ account: binding.id, modelFamily, reason, evidence });
     if (reserved) {
       state.gen = reserved.gen;
       state.aff = reserved.disposition;
@@ -2350,7 +2557,7 @@ function createSessionAffinityRequest({
     if (state.gen === null) return;
     // `aff` はこの要求が実際にどの口座へ行ったかを表す。
     if (account.id !== state.reservedId) state.aff = 'switch';
-    const confirmed = affinity.note(key, {
+    const confirmed = noteBinding({
       account: account.id,
       modelFamily,
       expectedGen: state.gen,
@@ -2541,15 +2748,10 @@ function awaitQuotaGrace(req, res, waitMs) {
 // 口座選びの系統と、proxy の行に書く深さを、本文の1回の解析から取る。
 // 系統は model だけで決め、深さの有無で変わらない。
 function routingRequestFacts(body) {
-  let parsed;
-  try {
-    parsed = JSON.parse(body.toString('utf8'));
-  } catch {
-    return { modelFamily: null, requestEffort: null };
-  }
+  const { model, requestEffort } = requestBodyFacts(body);
   return {
-    modelFamily: isFableRoutingModelId(parsed?.model) ? 'fable' : null,
-    requestEffort: requestEffortFromBody(parsed),
+    modelFamily: isFableRoutingModelId(model) ? 'fable' : null,
+    requestEffort,
   };
 }
 
@@ -3172,6 +3374,7 @@ async function forwardWithRotation(options) {
   observability = DEFAULT_OBSERVABILITY,
   usageEventWriter = null,
   proxyErrorContext = null,
+  requestState = null,
   persistQuotaRecovery = null,
   allowQuotaRecovery = true,
   unattributedRateLimit = null,
@@ -3205,6 +3408,7 @@ async function forwardWithRotation(options) {
     accountManager,
     affinity: sessionAffinity,
     settings: sessionAffinitySettings,
+    requestState,
   });
   if (proxyErrorContext && affinityRequest?.sid) proxyErrorContext.sid = affinityRequest.sid;
   // sid 付与率の母数。ここを通る要求だけを数えるので、gpt-* 宛の要求
@@ -3323,10 +3527,12 @@ async function forwardWithRotation(options) {
         observability,
         usageEvents,
         proxyErrorContext,
+        requestState,
       })) return;
       sendUnavailableAccounts(res, accountManager, mapExhaustion, { req, logger, affinityLog: affinityRequest, modelFamily });
       return;
     }
+    noteSelectedAccount(requestState, account.id);
     if (proxyErrorContext) proxyErrorContext.account = account.id;
 
     // 猶予は「選択の直後・資格情報の解決の前」に置く。
@@ -3542,6 +3748,7 @@ async function forwardWithRotation(options) {
       requestEffort,
       observability,
       usageEvents,
+      requestState,
     });
     if (!accountManager.accounts.includes(account)) {
       finishStaleAccountResponse(res, result.passthroughResponse, mapExhaustion);
@@ -3600,6 +3807,7 @@ async function forwardWithRotation(options) {
         requestEffort,
         observability,
         usageEvents,
+        requestState,
       });
       if (!accountManager.accounts.includes(account)) {
         finishStaleAccountResponse(res, retryResult.passthroughResponse, mapExhaustion);
@@ -3689,9 +3897,18 @@ async function forwardWithRotation(options) {
       observability,
       usageEvents,
       proxyErrorContext,
+      requestState,
     })) return;
     sendUnavailableAccounts(res, accountManager, mapExhaustion, { req, logger, affinityLog: affinityRequest, modelFamily });
   }
+}
+
+function noteSelectedAccount(requestState, accountId) {
+  if (!requestState) return;
+  if (requestState.selectedId !== null && requestState.selectedId !== accountId) {
+    requestState.immediate = true;
+  }
+  requestState.selectedId = accountId;
 }
 
 function quotaRecoveryDeadline(headers, now, modelFamily, threshold, fableCompat = false) {
@@ -3752,12 +3969,13 @@ async function forwardQuotaRecovery({
   req, res, body, upstream, accountManager, secretStore, tokenRefresher, currentCredentialReader, currentProfileFetcher,
   allowLiveClaudeCodeCredentials, logger, upstreamIdleTimeoutMs, quotaShapeObserver, upstreamConnectTimeoutMs,
   upstreamConnectRetryDelayMs, modelFamily, requestEffort, observability, usageEvents, affinityRequest,
-  persistQuotaRecovery, exhaustionMapper = null, upstreamOverloadMapper = null,
+  persistQuotaRecovery, exhaustionMapper = null, upstreamOverloadMapper = null, requestState = null,
 }) {
   if (!accountManager.quotaRecoveryEnabled() || typeof persistQuotaRecovery !== 'function'
     || req.method !== 'POST' || new URL(req.url, 'http://local.invalid').pathname !== '/v1/messages') return false;
   const probe = accountManager.reserveQuotaRecovery(modelFamily, account => affinityRequest?.recoveryAllowed?.(account) !== false);
   if (!probe) return false;
+  noteSelectedAccount(requestState, probe.account.id);
   let result = 'unknown';
   let status = null;
   let notBefore = null;
@@ -3878,7 +4096,7 @@ async function forwardQuotaRecovery({
       passthroughErrors: true, allowReactiveQuotaConfirmation: false, allowQuotaRetry: false, allowAuthRefreshRetry: false,
       logger: null, upstreamIdleTimeoutMs, quotaShapeObserver, upstreamConnectTimeoutMs,
       upstreamConnectRetries: 0, upstreamConnectRetryDelayMs, requestEffort, observability, usageEvents,
-      exhaustionMapper, upstreamOverloadMapper,
+      exhaustionMapper, upstreamOverloadMapper, requestState,
       quotaRecoveryProbe: {
         modelFamily,
         isCurrent: validIdentity,
@@ -3934,6 +4152,7 @@ async function forwardCurrentUnavailableAccount({
   observability = DEFAULT_OBSERVABILITY,
   usageEvents = null,
   proxyErrorContext = null,
+  requestState = null,
 }) {
   // on must never turn an unknown/stale or >=99% candidate into a last-resort
   // send. The legacy fallback remains byte-for-byte available in off/shadow.
@@ -3951,6 +4170,7 @@ async function forwardCurrentUnavailableAccount({
   const account = accountManager.getFallbackAccount();
   if (!account) return false;
   if (accountManager.unavailableReason(account)?.type === 'oauth_organization_denied') return false;
+  noteSelectedAccount(requestState, account.id);
   if (proxyErrorContext) proxyErrorContext.account = account.id;
 
   let secret;
@@ -4024,6 +4244,7 @@ async function forwardCurrentUnavailableAccount({
     requestEffort,
     observability,
     usageEvents,
+    requestState,
   });
   return true;
 }
@@ -4497,6 +4718,7 @@ async function forwardOnceInner({
   // forwardOnce() が計測するときだけ渡る。null なら何も記録しない。
   usageEventState = null,
   quotaRecoveryProbe = null,
+  requestState = null,
   // 枠ヘッダの無い 429 の上限（createProxyServer の unattributedRateLimit）。2xx での数え直しは常に、
   // 429 を数えるのは countUnattributedRateLimit が真（論理要求の最初の送信）のときだけ。
   unattributedRateLimit = null,
@@ -4632,6 +4854,7 @@ async function forwardOnceInner({
       },
       onResponse(upstreamRes) {
         headersAtMs = Date.now();
+        if (requestState && upstreamRes.statusCode >= 400) requestState.immediate = true;
         quotaShapeObserver?.headers(account.id, upstreamRes.statusCode, upstreamRes.headers);
         const probeNow = quotaRecoveryProbe ? accountManager.quotaRecovery.referenceTime() : null;
         const probeObservation = quotaRecoveryProbe ? {
@@ -5590,8 +5813,7 @@ function buildObservationLog({
   fiveHourWindow = true,
 }) {
   const quota = parseRateLimitHeaders(upstreamResponse.headers);
-  // 既定では要求本文を読まない。本文は数百 KB〜数 MB あり、JSON.parse の追加1回が
-  // 要求ごとの実コストになる。まずヘッダ付与率を測ってから有効化を決める。
+  // ログのセッション鍵は既定でヘッダから取り、設定で許可されたときだけ本文も使う。
   const sessionSource = observability.requestLog.sessionFromBody ? body : null;
   return {
     model: observation?.model ?? null,

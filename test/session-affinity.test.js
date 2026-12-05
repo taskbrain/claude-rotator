@@ -945,6 +945,72 @@ describe('SessionAffinity holds', () => {
   });
 });
 
+describe('SessionAffinity#viewEntries', () => {
+  it('includes requested families that differ from the default detour until a send is recorded', () => {
+    const { affinity } = createAffinity();
+    const binding = reserve(affinity, 'session-detour', 'acct-a');
+    affinity.noteDetour('session-detour', { from: 'acct-a', to: 'acct-b', expectedGen: binding.gen });
+    reserve(affinity, 'session-bound', 'acct-a');
+
+    const families = ['fable'];
+    assert.deepEqual(affinity.viewEntries({ families }), [
+      { k: sidHash('session-detour'), a: 'acct-b', f: { fable: 'acct-a' } },
+      { k: sidHash('session-bound'), a: 'acct-a' },
+    ]);
+
+    affinity.noteSent('session-detour', 'acct-b');
+    assert.deepEqual(affinity.viewEntries({ families }), [
+      { k: sidHash('session-detour'), a: 'acct-b' },
+      { k: sidHash('session-bound'), a: 'acct-a' },
+    ]);
+  });
+
+  it('uses last sent, then detour, then binding, and includes only differing family accounts', () => {
+    const { affinity } = createAffinity();
+    reserve(affinity, 'session-sent', 'acct-a');
+    const sent = reserve(affinity, 'session-sent', 'acct-b', { modelFamily: 'fable', reason: 'family_exhausted' });
+    affinity.noteDetour('session-sent', { from: 'acct-a', to: 'acct-b', expectedGen: sent.gen });
+    affinity.noteSent('session-sent', 'acct-c');
+    const detour = reserve(affinity, 'session-detour', 'acct-a');
+    affinity.noteDetour('session-detour', { from: 'acct-a', to: 'acct-b', expectedGen: detour.gen });
+    reserve(affinity, 'session-bound', 'acct-a');
+    const family = reserve(affinity, 'session-bound', 'acct-b', { modelFamily: 'fable', reason: 'family_exhausted' });
+    affinity.noteDetour('session-bound', {
+      from: 'acct-b', to: 'acct-a', modelFamily: 'fable', expectedGen: family.gen,
+    });
+    affinity.noteDetour('session-bound', {
+      from: 'acct-a', to: 'acct-c', modelFamily: 'opus', expectedGen: family.gen,
+    });
+
+    assert.deepEqual(affinity.viewEntries(), [
+      { k: sidHash('session-sent'), a: 'acct-c' },
+      { k: sidHash('session-detour'), a: 'acct-b' },
+      { k: sidHash('session-bound'), a: 'acct-a', f: { opus: 'acct-c' } },
+    ]);
+  });
+
+  it('hides expired unheld rows without changing entries, counts or notifications', () => {
+    const { affinity, clock, logger } = createAffinity({ idleTtlMs: 60_000 });
+    let changes = 0;
+    affinity.onChange = () => { changes += 1; };
+    reserve(affinity, 'session-expired', 'acct-a');
+    reserve(affinity, 'session-held', 'acct-b');
+    const release = affinity.hold('session-held');
+    const before = {
+      exported: affinity.export(), summary: affinity.summary(), changes, logs: [...logger.lines],
+    };
+
+    assert.deepEqual(affinity.viewEntries({ now: clock.ms + 60_001 }), [
+      { k: sidHash('session-held'), a: 'acct-b' },
+    ]);
+    assert.deepEqual(affinity.export(), before.exported);
+    assert.deepEqual(affinity.summary(), before.summary);
+    assert.equal(changes, before.changes);
+    assert.deepEqual(logger.lines, before.logs);
+    release();
+  });
+});
+
 describe('normalizeSessionAffinity', () => {
   it('falls back to the shared defaults when the section is absent or is not an object', () => {
     // セクションが無い／型が違う、のいずれでも既定（mode:"off"）へ倒れる。
@@ -966,12 +1032,20 @@ describe('normalizeSessionAffinity', () => {
       warmTtlMs: 3_600_000,
       drainStartUtilization: 0.85,
       persist: true,
+      viewFile: null,
     });
     assert.deepEqual(normalizeSessionAffinity({}), DEFAULT_SESSION_AFFINITY);
   });
 
   it('normalizes every key when the section is fully specified', () => {
-    assert.deepEqual(normalizeSessionAffinity(FULL_SECTION), FULL_SECTION);
+    const settings = { ...FULL_SECTION, viewFile: '/absolute/path/to/session-view.json' };
+    assert.deepEqual(normalizeSessionAffinity(settings), settings);
+  });
+
+  it('defaults viewFile to null unless it is an absolute path string without NUL', () => {
+    for (const viewFile of [undefined, null, '', 'relative/session-view.json', 42, {}, [], '/invalid\0/view.json']) {
+      assert.deepEqual(normalizeSessionAffinity({ ...FULL_SECTION, viewFile }), { ...FULL_SECTION, viewFile: null });
+    }
   });
 
   it('keeps the remaining defaults when only one key is written (浅いマージの罠)', () => {

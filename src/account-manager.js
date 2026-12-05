@@ -105,6 +105,7 @@ export class AccountManager {
     this.rotationPolicy = normalizeRotationPolicy(rotationPolicy);
     this.eventHistoryEnabled = eventHistory === true;
     this.stateListener = null;
+    this.accountStopVersion = 0;
     this.events = [];
     this.quotaHeaderRejectRecordedAt = new Map();
     this.fiveHourWindowEnabled = true;
@@ -829,6 +830,7 @@ export class AccountManager {
     account.rateLimitedUntil = Math.min(MAX_DATE_TIMESTAMP_MS - 1, this.now() + retryAfterMs);
     account.temporaryUnavailableReason = { ...reason };
     account.status = 'throttled';
+    this.accountStopVersion += 1;
     this.recordEvent({
       at: new Date(this.now()).toISOString(),
       type: event.eventType || 'upstream-error',
@@ -864,6 +866,7 @@ export class AccountManager {
     if (cause) account.errorReason.cause = cause;
     account.errorReason.at = normalizeDetectedAt(details?.at)
       || new Date(this.now()).toISOString();
+    this.accountStopVersion += 1;
     this.recordEvent({
       at: new Date(this.now()).toISOString(),
       type: 'account-error',
@@ -983,6 +986,7 @@ export class AccountManager {
         quotaExhaustionEventKey: credentialIdentityChanged
           ? null
           : existing.quotaExhaustionEventKey,
+        quotaStopKeys: credentialIdentityChanged ? null : existing.quotaStopKeys,
         // A changed credential has its own expiry, not known until its first refresh.
         loginExpiryTracked: tracksLoginExpiry(account),
         loginExpiresAt: credentialIdentityChanged ? null : existing.loginExpiresAt,
@@ -1211,6 +1215,7 @@ export class AccountManager {
         : clonePlainObject(saved.errorReason);
       this.normalizeRestoredCredentialCooldown(account);
       account.quotaExhaustionEventKey = null;
+      account.quotaStopKeys = null;
       this.refreshQuotaState(account);
     }
 
@@ -1609,7 +1614,18 @@ export class AccountManager {
     }
     if (account.status === 'error') return;
 
-    const quotaReason = quotaUnavailableReason(q, this.switchThreshold);
+    let quotaReason;
+    let stopKeys = null;
+    let addedStop = false;
+    for (const reason of quotaUnavailableReasons(q, this.switchThreshold)) {
+      quotaReason ??= formatQuotaUnavailableReason(reason);
+      const key = JSON.stringify([reason.type, reason.claim ?? reason.window, reason.resetAt]);
+      stopKeys ??= new Set();
+      stopKeys.add(key);
+      if (!account.quotaStopKeys?.has(key)) addedStop = true;
+    }
+    account.quotaStopKeys = stopKeys;
+    if (addedStop) this.accountStopVersion += 1;
     if (quotaReason) {
       account.status = 'exhausted';
       this.recordQuotaExhausted(account, quotaReason);
@@ -2048,6 +2064,7 @@ export class AccountManager {
       temporaryUnavailableReason: null,
       errorReason: null,
       quotaExhaustionEventKey: null,
+      quotaStopKeys: null,
       loginExpiryTracked: tracksLoginExpiry(account),
       loginExpiresAt: null,
       loginExpirySeen: false,
@@ -2140,28 +2157,49 @@ function normalizeCredentialRevision(value) {
 }
 
 export function quotaUnavailableReason(quota, threshold) {
+  return formatQuotaUnavailableReason(quotaUnavailableReasons(quota, threshold).next().value);
+}
+
+function formatQuotaUnavailableReason(reason) {
+  if (reason?.type === 'quota_exhausted' && reason.resetAt) {
+    return { ...reason, resetAt: new Date(reason.resetAt).toISOString() };
+  }
+  return reason ?? null;
+}
+
+function* quotaUnavailableReasons(quota, threshold) {
   if (quota.unified5h != null && quota.unified5h >= threshold) {
-    return {
+    yield {
       type: 'quota_exhausted',
       window: '5h',
       utilization: quota.unified5h,
-      resetAt: quota.unified5hReset ? new Date(quota.unified5hReset).toISOString() : null,
+      resetAt: quota.unified5hReset || null,
     };
   }
   if (quota.unified7d != null && quota.unified7d >= threshold) {
-    return {
+    yield {
       type: 'quota_exhausted',
       window: '7d',
       utilization: quota.unified7d,
-      resetAt: quota.unified7dReset ? new Date(quota.unified7dReset).toISOString() : null,
+      resetAt: quota.unified7dReset || null,
     };
   }
-  const scopedReason = scopedWeeklyQuotaUnavailableReason(quota.weeklyScoped, threshold);
-  if (scopedReason) return scopedReason;
+  if (Array.isArray(quota.weeklyScoped)) {
+    for (const limit of quota.weeklyScoped) {
+      if (!limit || typeof limit.utilization !== 'number' || limit.utilization < threshold) continue;
+      yield {
+        type: 'quota_exhausted',
+        window: `7d ${limit.label || limit.key || 'scoped'}`,
+        claim: `seven_day_${limit.key || 'scoped'}`,
+        utilization: limit.utilization,
+        resetAt: limit.resetAt || null,
+      };
+    }
+  }
   if (quota.tokensLimit != null && quota.tokensRemaining != null) {
     const utilization = 1 - quota.tokensRemaining / quota.tokensLimit;
     if (utilization >= threshold) {
-      return {
+      yield {
         type: 'token_rate_limit_exhausted',
         utilization,
         resetAt: quota.resetsAt || null,
@@ -2171,14 +2209,13 @@ export function quotaUnavailableReason(quota, threshold) {
   if (quota.requestsLimit != null && quota.requestsRemaining != null) {
     const utilization = 1 - quota.requestsRemaining / quota.requestsLimit;
     if (utilization >= threshold) {
-      return {
+      yield {
         type: 'request_rate_limit_exhausted',
         utilization,
         resetAt: quota.resetsAt || null,
       };
     }
   }
-  return null;
 }
 
 /**
@@ -2786,21 +2823,6 @@ function blockingQuotaWindowEnds(quota, threshold, modelFamily, extended = false
 
 function finiteResetAt(value) {
   return typeof value === 'number' && Number.isFinite(value) && value !== Number.MAX_SAFE_INTEGER ? value : null;
-}
-
-function scopedWeeklyQuotaUnavailableReason(value, threshold) {
-  if (!Array.isArray(value)) return null;
-  for (const limit of value) {
-    if (!limit || typeof limit.utilization !== 'number' || limit.utilization < threshold) continue;
-    return {
-      type: 'quota_exhausted',
-      window: `7d ${limit.label || limit.key || 'scoped'}`,
-      claim: `seven_day_${limit.key || 'scoped'}`,
-      utilization: limit.utilization,
-      resetAt: limit.resetAt ? new Date(limit.resetAt).toISOString() : null,
-    };
-  }
-  return null;
 }
 
 export function isNearQuota(quota, threshold) {

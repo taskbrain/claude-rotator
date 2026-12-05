@@ -5,6 +5,7 @@ import {
   decideRecoveryWaitResponse, formatLogMeta, parseBridgeContract, quotaWaits,
   RECOVERY_WAIT_RETRY_AFTER_SECONDS, withoutRateLimitHeaders,
 } from './degrade-state.js';
+import { isPlainBodyBuffer, requestBodyFacts } from './request-body-facts.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
@@ -257,7 +258,8 @@ export function safeParseBody(body) {
   }
 }
 
-export function safeParseModel(body) {
+export function safeParseModel(body, options) {
+  if (isPlainBodyBuffer(body)) return requestBodyFacts(body, options).model;
   const model = safeParseBody(body)?.model;
   return typeof model === 'string' ? model : null;
 }
@@ -269,10 +271,14 @@ export function shouldRouteToOpenAiBridge(body, settings) {
     // 無効時は body を一切パースしない（無駄なパースを避ける早期 return）。
     return { route: false, model: null, reason: settings?.warning ? 'parse-error' : 'disabled' };
   }
-  const parsed = safeParseBody(body);
-  const model = typeof parsed?.model === 'string' ? parsed.model : null;
+  let match;
+  const modelOnly = model => {
+    match = Boolean(model && settings.modelPattern.test(model));
+    return match;
+  };
+  const model = safeParseModel(body, { modelOnly });
   if (!model) return { route: false, model: null, reason: 'parse-error' };
-  if (!settings.modelPattern.test(model)) return { route: false, model, reason: 'no-match' };
+  if (!(match ?? modelOnly(model))) return { route: false, model, reason: 'no-match' };
   return { route: true, model, reason: 'match' };
 }
 
