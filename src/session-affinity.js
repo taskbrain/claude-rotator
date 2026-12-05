@@ -12,6 +12,7 @@
 // 衝突しても要求は必ず通る。
 // 鍵の抽出・正規化・指紋化は `./session-key.js` の1箇所に置き、
 // ここからは再 export するだけにする。以前は同じ実装がこのファイルにも複製されていた。
+import { isAbsolute } from 'node:path';
 import { sidHash } from './session-key.js';
 
 export {
@@ -67,6 +68,7 @@ export const DEFAULT_SESSION_AFFINITY = Object.freeze({
   warmTtlMs: DEFAULT_WARM_TTL_MS,
   drainStartUtilization: 0.85,
   persist: true,
+  viewFile: null,
 });
 
 // `off`＝コード経路にも入らず現行と同一 ／ `observe`＝鍵の抽出とログだけ ／ `on`＝固定。
@@ -140,6 +142,9 @@ export function normalizeSessionAffinity(raw) {
     drainStartUtilization: clampSetting(raw.drainStartUtilization, 'drainStartUtilization'),
     // 既定が真のキーなので、真偽値の `false` だけを「切った」と読む（型違いは既定へ）。
     persist: raw.persist !== false,
+    viewFile: typeof raw.viewFile === 'string' && !raw.viewFile.includes('\0') && isAbsolute(raw.viewFile)
+      ? raw.viewFile
+      : null,
   });
 }
 
@@ -683,7 +688,7 @@ export class SessionAffinity {
   /**
    * 指紋（`sidHash` の値）でそのセッションのバインドを読む。**表は一切書き換えない**
    * （期限切れの行も落とさず `null` を返すだけ。時計の逆行の丸めもしない）。
-   * `GET /internal/session/<sid>` 専用の読み取り口。
+   * `GET /internal/session/<sid>` と表示用の写しで使う読み取り口。
    *
    * @param {string} hash セッション鍵の SHA-256 先頭12桁。
    * @param {{modelFamily?:string|null, now?:number}} [options]
@@ -696,6 +701,25 @@ export class SessionAffinity {
     const idle = !Number.isFinite(entry.lastSeen) || Math.max(0, now - entry.lastSeen) > this.idleTtlMs;
     if (idle && !held(entry)) return null;
     return { ...snapshot(hash, entry, modelFamily), lastSent: typeof entry.lastSent === 'string' ? entry.lastSent : null };
+  }
+
+  viewEntries({ now = this.now(), families = [] } = {}) {
+    const entries = [];
+    for (const [k, entry] of this.entries) {
+      const view = this.peek(k, { now });
+      if (!view) continue;
+      const a = view.lastSent ?? view.detour ?? view.bound;
+      const modelFamilies = new Set([...Object.keys(entry.families), ...Object.keys(entry.detours ?? {}), ...families]);
+      const familyAccounts = [];
+      for (const modelFamily of modelFamilies) {
+        if (!modelFamily) continue;
+        const familyView = this.peek(k, { modelFamily, now });
+        const account = familyView.lastSent ?? familyView.detour ?? familyView.bound;
+        if (account !== a) familyAccounts.push([modelFamily, account]);
+      }
+      entries.push(familyAccounts.length ? { k, a, f: Object.fromEntries(familyAccounts) } : { k, a });
+    }
+    return entries;
   }
 
   /**

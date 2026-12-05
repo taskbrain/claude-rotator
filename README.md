@@ -652,6 +652,7 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 | `sessionAffinity.warmTtlMs` | `3600000`（1時間） | 最後のリクエストからこの時間以内のセッションを「キャッシュがまだ生きている」とみなします。`60000`〜`21600000` に丸めます。この時間を過ぎたセッションは、アカウントの割り当てを決めるときの重みから外れ、`drainStartUtilization` の対象になります |
 | `sessionAffinity.drainStartUtilization` | `0.85` | キャッシュが失効したセッションを、空いているアカウントへ移し始める使用率。`0`〜`1` に丸めます（**`1` を指定するとこの動作を行いません**）。移すキャッシュがもう無いセッションだけが対象で、キャッシュが生きているセッションはこの設定では動きません |
 | `sessionAffinity.persist` | `true` | `false` にするとメモリ上だけで保持し、`runtime-state.json` へは書きません |
+| `sessionAffinity.viewFile` | `null` | セッションの表示用 JSON を書く絶対パス。省略すると書きません |
 
 数値キーは、数値でない値や有限でない値を書くと既定値に戻り、値域を外れた値は上限・下限へ丸めます（エラーにはなりません）。`persist` は真偽値の `false` だけを「無効」と読み、それ以外の型は既定の `true` になります。セクション自体が object でない場合も、すべて既定値として扱います。
 
@@ -678,6 +679,34 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 通常の要求完了による保存は5秒ごとにまとめます。エラー応答、現在の口座の切り替え、上流から一度でもエラーを受けた要求、途中で口座に停止の印を付けた・送り先を乗り換えた要求、保存対象のセッションの割り当てを新しく作った・替えた要求は、完了時にすぐ保存します。明示的な保存操作でもすぐに書き込みます。`POST /internal/reload` では、セッションの割り当てや認証の照合結果など、保存する状態が変わった場合に書き込みます。使用量のポーリングが有効な場合は、再読込に伴う使用量の更新でも保存します。こうした保存が発生しない再読込では、保存待ちの使用量は次の保存まで待ちます。サーバーが動いている間に書き込みが失敗した場合は、次の保存間隔で再試行します。
 
 終了の合図（`SIGINT`・`SIGTERM`）を受けると、サーバーを閉じる前後の書き切りとサーバーを閉じる処理を、それぞれ最大5秒まで待ちます。プロセスは最初の合図から最大8秒で終了し、Linux の常駐サービス（systemd）の停止猶予10秒に収まります。全体の期限に達するか、終了処理中に2回目の合図を受けると、その場で終了します。異常終了やこれらの即時終了では、保存待ちの変化、処理中の要求の変化、書き込みが完了していない変化を失うことがあります。サーバーを閉じる段の期限（既定5秒）に達すると、全体の期限より前でも処理中の要求の接続を切るため、その要求の変化を失うことがあります。サーバーを閉じた後の最後の書き込みが失敗した場合は、再試行せずに終了し、その変化を失うことがあります。通常の集約間隔は5秒ですが、書き込みが遅れたり失敗が続いたりすると、未保存の期間はそれより長くなることがあります。ファイルには最後に置き換えた完全な状態が残ります。
+
+#### セッションの表示用ファイル（`sessionAffinity.viewFile`）
+
+`GET /internal/session/<sid>?family=fable` は、12桁のセッション指紋を指定して、そのセッションのアカウントと枠を読み取る口です。statusline などが常駐 server に問い合わせずにセッションと枠の写しを読むには、`sessionAffinity.viewFile` に `/absolute/path/to/session-view.json` のような絶対パスを指定します。`mode` が `observe` または `on` の間、3秒固定の周期で1つの JSON ファイルに書きます。既定の `null` や `mode: "off"` では書きません。設定は起動と `POST /internal/reload` で読み直します。
+
+セッションごとの送り先の表示に `sessions` を使えるのは `mode: "on"` のときだけです。`observe` でも `accounts` は更新されますが、要求の送り先はセッションの表に記録されません。`sessions` は空のままか、`on` のときの行が残ります。送り先が変わっても、残っている行には新しい `generatedAt` と一緒に以前の送り先が出ます。
+
+`accounts` の `quota` に入るのは週の枠（7日枠と、モデルなどで分かれた週の枠）だけです。`fiveHourWindow.enabled: true` でも5時間枠は写しに入りません。5時間枠が要る場合は、従来どおり `GET /internal/status` などから取得してください。
+
+不正なパスは `affinity_view_file warning=invalid-path` を記録し、書き込みを無効にします。本体が使う設定ファイル、`runtime-state.json`、`server.log`、`alert-expiry.json`、`drift-watch.json` の5つと同じパスを指定した場合も書き込みを無効にし、`affinity_view_file warning=reserved-path` を記録します。親フォルダのシンボリックリンクを解いて同じパスになる別名も対象です。大文字小文字を区別しないファイルシステムでファイル名の大文字小文字だけが異なる表記、本体のファイル自体がシンボリックリンクの場合のリンク先、ローテーション後のログ（`server.log.1` など）、日ごとの使用量ログ、Linux のアカウントごとの資格情報ファイルは検出しません。書き込みは既存のファイルを置き換えるため、`viewFile` には表示専用のパスを指定してください。
+
+```json
+{
+  "v": 1,
+  "generatedAt": 1700000000000,
+  "affinityMode": "on",
+  "currentAccount": "acct-a",
+  "accounts": {
+    "acct-a": { "name": "A", "status": "active", "quota": { "unified7d": 0.38, "unified7dReset": 1700000000000, "weeklyScoped": [] } },
+    "acct-b": { "name": "B", "status": "active", "quota": null }
+  },
+  "sessions": { "0123456789ab": { "a": "acct-a", "f": { "fable": "acct-b" } } }
+}
+```
+
+`sessions` の鍵はセッション ID の SHA-256 の先頭12桁です。`a` は直前の送信先、迂回先、結び付け先の順で、最初に値があるアカウント ID です。`f` には `a` と異なる系統別のアカウントだけが入り、該当する系統がない場合は省略されます。`weeklyScoped` の各要素は `key`、`utilization`、`resetAt` を持ちます。資格情報と生のセッション ID は含みません。表示名が `@` を含むときは `name` が `null` になり、読み手はアカウント ID を表示名に使います。アカウント ID は `accounts` の鍵および `currentAccount`、`a`、`f` にそのまま書かれるため、`claude-rotator login --id <id>` で指定したり設定ファイルに手書きしたりした ID に `@` が含まれる場合（メールアドレスなど）は、その値が写しに入ります。`claude-rotator login` で `--id` を省略し、メールアドレスが表示名に使われる場合も、ID はアドレスを小文字にし、記号を `-` に置き換えた形で同じ箇所に出ます。ID から元のアドレスを読み取れる場合があります。
+
+`generatedAt` は写しを作った時刻の epoch ミリ秒です。書き込みを無効にしたり書き先を替えたりしても前のファイルは残るため、読み手は `generatedAt` の古さで更新が止まったと判断できます。
 
 ### 再ログインなどの知らせ（`alerts`）
 
@@ -2250,6 +2279,7 @@ Configuration keys (the whole section may be omitted):
 | `sessionAffinity.warmTtlMs` | `3600000` (1 hour) | A session whose last request is within this window is treated as still holding an upstream cache. Clamped to `60000`–`21600000`. Past it, the session stops counting towards the weight of its account when a new assignment is ranked, and becomes eligible for `drainStartUtilization` |
 | `sessionAffinity.drainStartUtilization` | `0.85` | The usage ratio at which a session whose cache has expired is moved to a freer account. Clamped to `0`–`1` (**`1` turns this off**). Only sessions with no cache left to lose are moved; a session that still holds a cache is never moved by this setting |
 | `sessionAffinity.persist` | `true` | With `false` the table is kept in memory only and never written to `runtime-state.json` |
+| `sessionAffinity.viewFile` | `null` | Absolute path to the session display JSON file. Omit it to disable writing |
 
 A numeric key that is not a finite number falls back to its default, and a value outside the range is clamped rather than rejected (neither is an error). `persist` reads only the boolean `false` as "off"; any other type leaves the default `true`. A section that is not an object falls back to every default as well.
 
@@ -2276,6 +2306,20 @@ The three values of `mode`:
 Routine saves triggered by completed requests are batched every five seconds. The proxy saves immediately when a request finishes if it returned an error, changed the current account, received any upstream error response, marked an account unavailable, switched the account used for forwarding, or created or changed a session assignment configured for persistence. Explicit save operations also write immediately. `POST /internal/reload` saves when persisted state changes, such as session assignments or credential reconciliation results. When usage polling is enabled, the usage refresh during reload also saves. A reload that triggers neither save leaves pending usage changes until the next save. While the server is running, a failed write is retried after the next save interval.
 
 On `SIGINT` or `SIGTERM`, the proxy waits up to five seconds per shutdown stage to flush pending changes, close the server, and flush again. The process exits within eight seconds of the first signal, inside the Linux systemd service's ten-second stop timeout. Reaching the overall deadline or receiving a second signal during shutdown exits the process immediately. These immediate exits and abrupt exits can lose changes waiting to be saved, changes from requests still in progress, and writes that did not finish. If closing the server reaches its own deadline (five seconds by default), the proxy cuts connections for in-flight requests even before the overall deadline, and changes from those requests may be lost. If the final write fails after the server closes, the proxy exits without retrying and those changes may be lost. The usual batching interval is five seconds, and a slow writer or repeated failures can leave a longer period of changes unsaved. The file retains the last complete state renamed into place.
+
+##### Session display file (`sessionAffinity.viewFile`)
+
+`GET /internal/session/<sid>?family=fable` reads the account and quota for a session by its 12-character fingerprint. To let a statusline read a snapshot of session and quota information without contacting the server, set `sessionAffinity.viewFile` to an absolute path such as `/absolute/path/to/session-view.json`. While `mode` is `observe` or `on`, the server writes to one JSON file on a fixed three-second interval. The default `null` and `mode: "off"` disable writing. The server reads the setting at startup and on `POST /internal/reload`.
+
+Use `sessions` to display per-session destinations only when `mode` is `on`. In `observe`, `accounts` still updates, but the server does not record request destinations in the session table. `sessions` stays empty or retains entries from `on`. Even if requests go to a different account, a retained entry can still show the previous account alongside a fresh `generatedAt`.
+
+The `quota` in `accounts` includes only weekly limits (the seven-day limit and scoped weekly limits, such as per-model limits). The snapshot omits five-hour limits even with `fiveHourWindow.enabled: true`. Continue to use `GET /internal/status` or another existing reader for five-hour limits.
+
+An invalid path logs `affinity_view_file warning=invalid-path` and disables writing. The server also disables writing and logs `affinity_view_file warning=reserved-path` if the path matches one of its five reserved files (the configuration file, `runtime-state.json`, `server.log`, `alert-expiry.json`, and `drift-watch.json`). The check also catches aliases that match after resolving symlinks in the parent directory. It does not catch filenames that differ only in case on a case-insensitive filesystem, the target of a reserved file that is itself a symlink, rotated logs such as `server.log.1`, daily usage logs, or per-account credential files on Linux. Writing replaces an existing file, so give `viewFile` a path dedicated to this snapshot.
+
+The JSON contains the schema version `v` (currently `1`), `generatedAt` (epoch milliseconds), `affinityMode`, `currentAccount`, `accounts`, and `sessions`. Accounts are keyed by ID and contain `name`, `status`, and `quota`. Quotas, when available, contain `unified7d`, `unified7dReset`, and a `weeklyScoped` array whose entries contain `key`, `utilization`, and `resetAt`. Sessions are keyed by the first 12 hex digits of the session ID's SHA-256. Each session's `a` is the first available account ID among the last account used, the detour account, and the binding. The optional `f` maps model families to account IDs that differ from `a`.
+
+The file contains no credentials or raw session IDs. When the display name contains `@`, `name` is `null` and readers use the account ID as the display name. Account IDs are written as-is as keys in `accounts` and in `currentAccount`, `a`, and `f`, so an ID containing `@`, such as an email address, appears in the file if you set it with `claude-rotator login --id <id>` or enter it by hand in the configuration file. If you omit `--id` from `claude-rotator login` and the email address is used as the display name, the ID appears in the same places with the address lowercased and its punctuation replaced with `-`. The original address may still be recognizable from the ID. Disabling writes or changing the destination leaves the previous file in place, so readers can use the age of `generatedAt` to detect when updates have stopped.
 
 #### Alerts for Re-Login and Other Problems (`alerts`)
 
