@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
+import { URGENCY_THRESHOLD } from '../src/account-urgency.js';
 import { parseUsageResponse } from '../src/oauth.js';
 
 const HOUR = 3_600_000;
@@ -112,7 +113,7 @@ describe('urgency with optional five-hour windows', () => {
       assert.equal(row(manager).exclusionReason, null);
     }
     manager.applyUsage('sample-a', { seven_day: week(0.35), five_hour: {
-      utilization: 0.97, resets_at: new Date(START + 10 * 60_000).toISOString(),
+      utilization: URGENCY_THRESHOLD, resets_at: new Date(START + 10 * 60_000).toISOString(),
     } });
     manager.applyUsage('sample-a', { seven_day: week(0.36), five_hour: null });
     assert.equal(manager.selectForNewAssignment(), null);
@@ -139,18 +140,18 @@ describe('urgency with optional five-hour windows', () => {
     assert.equal(row(manager).recoveryOnly, true);
   });
 
-  it('evaluates a Fable weekly cap only for Fable and never drops the 97 percent gate', () => {
+  it('evaluates a Fable weekly cap only for Fable and never drops the 99 percent gate', () => {
     const { manager, week } = setup();
     manager.applyUsage('sample-a', { seven_day: week(0.3), scoped_weekly: [
-      { key: 'claude_fable_5', label: 'Fable 5', ...week(0.97) },
+      { key: 'claude_fable_5', label: 'Fable 5', ...week(URGENCY_THRESHOLD) },
     ] });
-    manager.applyUsage('sample-b', { seven_day: week(0.96), five_hour: null });
+    manager.applyUsage('sample-b', { seven_day: week(0.98), five_hour: null });
     assert.equal(manager.selectForNewAssignment()?.id, 'sample-a');
     assert.equal(row(manager, 'other').eligible, true);
     assert.equal(row(manager, 'fable').eligible, false);
     assert.equal(row(manager, 'fable').exclusionReason, 'scoped-weekly-stop');
     assert.equal(manager.selectForNewAssignment({ modelFamily: 'fable' })?.id, 'sample-b');
-    manager.applyUsage('sample-b', { seven_day: week(0.97), five_hour: null });
+    manager.applyUsage('sample-b', { seven_day: week(URGENCY_THRESHOLD), five_hour: null });
     assert.equal(manager.selectForNewAssignment({ modelFamily: 'fable' }), null);
     assert.equal(manager.canSendWithUrgency(manager.find('sample-a'), 'fable'), false);
     assert.equal(manager.canSendWithUrgency(manager.find('sample-a')), true);

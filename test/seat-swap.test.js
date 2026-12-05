@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { claudeKeychainServiceName } from '../src/claude-keychain.js';
 import { runCli } from '../src/cli.js';
 import * as api from '../src/seat-swap.js';
+import { URGENCY_THRESHOLD } from '../src/account-urgency.js';
 import * as stores from '../src/seat-swap-store.js';
 import * as safety from '../src/seat-swap-safety.js';
 import { runSeatCli } from '../src/seat-swap-cli.js';
@@ -1617,7 +1618,7 @@ test('the outgoing account usage is saved and used while its stored access token
   assert.equal(saved.quota.unified7d, 0.4);
   // Later: alpha's stored access token has expired; beta is nearly used up.
   const later = s.now + 3 * 3_600_000;
-  s.usage.set('beta', usageAt(0.98, s.now + 86_400_000, 0.1, later + 3_600_000));
+  s.usage.set('beta', usageAt(URGENCY_THRESHOLD, s.now + 86_400_000, 0.1, later + 3_600_000));
   const result = await s.run('next', undefined, { now: () => later });
   assert.equal(result.accounts.find(row => row.account === 'beta').exclusionReason, 'weekly-stop');
   const alpha = result.accounts.find(row => row.account === 'alpha');
@@ -1639,7 +1640,7 @@ test('a saved reading at the limit is not proposed', async t => {
   const betaLong = s.credential('beta', s.now + 36_000_000);
   s.store.seed(s.services.source.beta, betaLong); s.latest.set('beta', betaLong);
   await s.prepare();
-  s.usage.set('alpha', usageAt(0.99, s.now + 2 * 86_400_000));
+  s.usage.set('alpha', usageAt(URGENCY_THRESHOLD, s.now + 2 * 86_400_000));
   await s.run('switch', 'beta');
   s.usage.delete('alpha'); s.usage.set('beta', usageAt(0.5, s.now + 86_400_000));
   const result = await s.run('next', undefined, { now: () => s.now + 3 * 3_600_000 });
@@ -1667,9 +1668,9 @@ test('a Keychain failure keeps its own code, and watch reads are retried a bound
 });
 
 // 10. Model-specific weekly limits.
-test('selection.modelFamily adds that family\'s weekly limit to the 97% line', async t => {
+test('selection.modelFamily adds that family\'s weekly limit to the 99% line', async t => {
   const s = await setup(t); await s.prepare();
-  const fable = { ...usageAt(0.3, s.now + 86_400_000), scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: 0.99, resets_at: new Date(s.now + 86_400_000).toISOString() }] };
+  const fable = { ...usageAt(0.3, s.now + 86_400_000), scoped_weekly: [{ key: 'fable', label: 'Fable', utilization: URGENCY_THRESHOLD, resets_at: new Date(s.now + 86_400_000).toISOString() }] };
   s.usage.set('alpha', usageAt(0.3, s.now + 3 * 86_400_000));
   s.usage.set('beta', fable);
   assert.equal((await s.run('next')).proposed, 'beta');

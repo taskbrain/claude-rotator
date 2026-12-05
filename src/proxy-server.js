@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { basename, dirname, join, resolve } from 'node:path';
-import { isUserTurnBoundary, urgencyMode } from './account-urgency.js';
+import { isUserTurnBoundary, urgencyMode, URGENCY_THRESHOLD } from './account-urgency.js';
 
 import {
   commonQuotaEvidence,
@@ -4154,7 +4154,7 @@ async function forwardCurrentUnavailableAccount({
   proxyErrorContext = null,
   requestState = null,
 }) {
-  // on must never turn an unknown/stale or >=97% candidate into a last-resort
+  // on must never turn an unknown/stale or >=99% candidate into a last-resort
   // send. The legacy fallback remains byte-for-byte available in off/shadow.
   if (accountManager.urgency?.mode === 'on' || accountManager.planQuotaMode === 'on') return false;
   if (sendCurrentQuotaUnavailableResponse({
@@ -4861,7 +4861,7 @@ async function forwardOnceInner({
           status: upstreamRes.statusCode,
           notBefore: upstreamRes.statusCode === 429 && probeNow !== null
             ? quotaRecoveryDeadline(upstreamRes.headers, probeNow, quotaRecoveryProbe.modelFamily,
-              Math.min(0.97, accountManager.configuredSwitchThreshold), accountManager.fableQuotaCompat) : null,
+              Math.min(URGENCY_THRESHOLD, accountManager.configuredSwitchThreshold), accountManager.fableQuotaCompat) : null,
         } : null;
         if (quotaRecoveryProbe && !quotaRecoveryProbe.isCurrent()) {
           quotaRecoveryProbe.onResponse(probeObservation);

@@ -17,7 +17,7 @@ function setup(policy = 'plan', mode = 'on') {
 }
 
 describe('review regressions: quota observations', () => {
-  it('keeps the proposed 97 percent stops in shadow when the actual legacy threshold is higher', () => {
+  it('keeps the proposed 99 percent stops in shadow when the actual legacy threshold is higher', () => {
     for (const window of ['five_hour', 'seven_day']) {
       const clock = { ms: START };
       const manager = new AccountManager({ accounts: [{ id: 'sample' }], now: () => clock.ms,

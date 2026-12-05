@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRuntimeStateWriter } from '../src/cli.js';
 import { AccountManager } from '../src/account-manager.js';
+import { URGENCY_THRESHOLD } from '../src/account-urgency.js';
 import { MemorySecretStore } from '../src/secret-store.js';
 import { createProxyServer } from '../src/proxy-server.js';
 import { OAuthTokenRefreshError } from '../src/oauth.js';
@@ -271,9 +272,9 @@ describe('quota recovery HTTP scenarios', () => {
   });
 
   for (const field of ['five_hour', 'seven_day', 'fable']) {
-    it(`does not probe a known future 97 percent ${field} window`, async () => {
+    it(`does not probe a known future 99 percent ${field} window`, async () => {
       const h = await fixture({ policy: 'urgency' });
-      const limit = { utilization: 0.97, resets_at: new Date(START + HOUR).toISOString() };
+      const limit = { utilization: URGENCY_THRESHOLD, resets_at: new Date(START + HOUR).toISOString() };
       h.manager.applyUsage('sample-a', field === 'fable'
         ? { scoped_weekly: [{ key: 'fable', label: 'Fable', ...limit }] } : { [field]: limit });
       await h.ask({ model: field === 'fable' ? 'claude-fable-5' : 'sonnet' });
@@ -1356,7 +1357,7 @@ describe('quota recovery rejection deadlines', () => {
   const overlappingRejections = {
     'retry-after': '1200',
     'anthropic-ratelimit-unified-reset': epoch(START + 3 * HOUR),
-    'anthropic-ratelimit-unified-5h-utilization': '0.97',
+    'anthropic-ratelimit-unified-5h-utilization': String(URGENCY_THRESHOLD),
     'anthropic-ratelimit-unified-5h-reset': epoch(START + 2 * HOUR),
     'anthropic-ratelimit-unified-7d-fable-utilization': '0.99',
     'anthropic-ratelimit-unified-7d-fable-reset': epoch(START + 4 * HOUR),
@@ -1410,16 +1411,47 @@ describe('quota recovery rejection deadlines', () => {
     {
       name: 'uses an exhausted five-hour window without adding a healthy weekly reset',
       headers: { ...healthyWindows,
-        'anthropic-ratelimit-unified-5h-utilization': '0.97',
+        'anthropic-ratelimit-unified-5h-utilization': String(URGENCY_THRESHOLD),
         'anthropic-ratelimit-unified-5h-reset': epoch(START + 2 * HOUR) },
       waitMs: 2 * HOUR,
     },
     {
       name: 'uses an exhausted weekly window without adding a healthy five-hour reset',
       headers: { ...healthyWindows,
-        'anthropic-ratelimit-unified-7d-utilization': '0.97',
+        'anthropic-ratelimit-unified-7d-utilization': String(URGENCY_THRESHOLD),
         'anthropic-ratelimit-unified-7d-reset': epoch(START + 2 * HOUR) },
       waitMs: 2 * HOUR,
+    },
+    // The rejected-window check on the recovery path uses the same 99% cap
+    // as account selection: a window at 98% is not taken as the rejection.
+    {
+      name: 'does not take a 98% five-hour window as the rejection under the 99% cap',
+      headers: { ...healthyWindows,
+        'anthropic-ratelimit-unified-5h-utilization': '0.98',
+        'anthropic-ratelimit-unified-5h-reset': epoch(START + 2 * HOUR) },
+      waitMs: HOUR,
+    },
+    {
+      name: 'does not take a 98% weekly window as the rejection under the 99% cap',
+      headers: { ...healthyWindows,
+        'anthropic-ratelimit-unified-7d-utilization': '0.98',
+        'anthropic-ratelimit-unified-7d-reset': epoch(START + 2 * HOUR) },
+      waitMs: HOUR,
+    },
+    {
+      name: 'does not take a 98% Fable window as the rejection for a Fable request under the 99% cap',
+      headers: {
+        'anthropic-ratelimit-unified-7d-fable-utilization': '0.98',
+        'anthropic-ratelimit-unified-7d-fable-reset': epoch(START + 2 * HOUR),
+      },
+      model: 'claude-fable-5', waitMs: HOUR,
+    },
+    {
+      name: 'uses a stricter configured threshold of 95% over the 99% cap to identify a rejected window',
+      headers: { ...healthyWindows,
+        'anthropic-ratelimit-unified-5h-utilization': '0.95',
+        'anthropic-ratelimit-unified-5h-reset': epoch(START + 2 * HOUR) },
+      threshold: 0.95, waitMs: 2 * HOUR,
     },
     {
       name: 'uses the Fable rejection reset for a Fable request',
