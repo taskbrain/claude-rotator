@@ -223,6 +223,9 @@ with every check described in *How a switch works* (and the minimum stay and
 hourly cap are checked under the same lock). When there is no candidate, the
 lane stays where it is; the watch never makes an account go past its limit.
 
+- The list of watched lanes, `pollMs` and the backoff are read when the
+  watch starts; restart it after adding a lane or changing them. Each
+  operation reads the configuration again.
 - `--once` runs one cycle; otherwise it runs until SIGINT or SIGTERM. A
   signal lets the operation in progress finish and stops before the next one;
   a second signal interrupts that operation at its next stage boundary, as it
@@ -421,6 +424,11 @@ exactly as it is and give seat swap lanes of their own: separate
 `CLAUDE_CONFIG_DIR` directories without the proxy's override. Nothing below
 stops or reconfigures the proxy.
 
+Run the seat commands from a terminal whose environment has no override (not
+from a shell started inside a session that routes through the proxy): an
+override in the environment applies to every lane, so every command stops
+with `PROXY_ENV_ACTIVE` and `seat watch` stops every lane.
+
 1. **One trial lane, two accounts, switched by hand.** Create a directory for
    the lane and one for a second account. Log each in with
    `CLAUDE_CONFIG_DIR=<dir> claude` and `/login` (two logins that are not
@@ -432,7 +440,7 @@ stops or reconfigures the proxy.
    shows the other account. *Undo:* switch back with `seat switch`.
 2. **Same lane, one watch cycle.** Add `"auto": { "enabled": true }` (in the
    single-lane form as `seatSwap.auto`, next to `lane`; with `lanes`, in the
-   lane's entry, not inside its `lane` object), run `seat watch --once` (prints what it would do, writes nothing),
+   lane's entry, not inside its `lane` object), run `seat watch --once` (reads the stored logins and usage, prints what it would do, writes nothing),
    then `seat watch --once --apply`.
    *Check:* the printed decision and `watch-events.jsonl`; `seat status`
    shows no `watchStop`. *Undo:* set `auto.enabled` to `false`.
@@ -447,7 +455,11 @@ stops or reconfigures the proxy.
    `auto.enabled` to `false` and stop using its directory. A lane that has
    been imported cannot be removed from `lanes`: the shared ledger would no
    longer match the configuration and every command would stop with
-   `HUMAN_REVIEW`.
+   `HUMAN_REVIEW`. Once a `stateDir` has been saved in the `lanes` form it
+   cannot go back to the single-lane form (also `HUMAN_REVIEW`); to go back,
+   start with a new `stateDir`. Before moving to the `lanes` form, stop any
+   running watch and clear a watch stop with `resolve`: the single-lane
+   `watch-stop.json` is not carried over to `watch-stop.<id>.json`.
 
 ## Moving from the proxy to seat swap
 
@@ -550,7 +562,7 @@ What the stage of an unfinished journal tells you:
 
 | Stage | State of the lane | What to do |
 |---|---|---|
-| `import-read`, `import-vault`, `import-commit` | Unchanged. The vault item of the account being imported may exist. | Not the first import: `resolve --lane-account <ledger's lane account>`, then, if `status` lists `claude-rotator-seat:<id>` for the account being imported, delete that item with Keychain Access and import it again (otherwise `import` refuses with `VAULT_OCCUPIED`). The first import (no ledger): delete the `stateDir` files and the new vault item and import again. |
+| `import-read`, `import-vault`, `import-commit` | Unchanged. The vault item of the account being imported may exist. | Not the first import: `resolve --lane-account <ledger's lane account>`, then, if `status` lists `claude-rotator-seat:<id>` for the account being imported, delete that item with Keychain Access and import it again (otherwise `import` refuses with `VAULT_OCCUPIED`). The first import (no ledger): delete the `stateDir` files and the new vault item and import again. The first import of a new lane when other lanes already share the `stateDir`: keep the shared ledger; once no seat command is running, delete only that lane's `journal.<id>.json` and the new vault item, and import again. |
 | `backup-outgoing`, `compare-lane` | Still the outgoing account. | `resolve --lane-account <outgoing>`. |
 | `write-lane` | The outgoing account, or already the incoming one if the stop came right after the lane write. | `resolve --lane-account <incoming>` first; if the server names another account (`IDENTITY_MISMATCH`), `resolve --lane-account <outgoing>`. |
 | `verify-lane`, `write-metadata` | Credential may already be the incoming account's; the display file may still show the outgoing one. | `status` shows the lane's modification time; run `resolve` with the account the server confirms (try the incoming one first). |
