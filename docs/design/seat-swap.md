@@ -426,8 +426,8 @@ stops or reconfigures the proxy.
 
 Run the seat commands from a terminal whose environment has no override (not
 from a shell started inside a session that routes through the proxy): an
-override in the environment applies to every lane, so every command stops
-with `PROXY_ENV_ACTIVE` and `seat watch` stops every lane.
+override in the environment applies to every lane, so every command that would change a
+lane stops with `PROXY_ENV_ACTIVE` and `seat watch` stops every lane.
 
 1. **One trial lane, two accounts, switched by hand.** Create a directory for
    the lane and one for a second account. Log each in with
@@ -562,7 +562,7 @@ What the stage of an unfinished journal tells you:
 
 | Stage | State of the lane | What to do |
 |---|---|---|
-| `import-read`, `import-vault`, `import-commit` | Unchanged. The vault item of the account being imported may exist. | Not the first import: `resolve --lane-account <ledger's lane account>`, then, if `status` lists `claude-rotator-seat:<id>` for the account being imported, delete that item with Keychain Access and import it again (otherwise `import` refuses with `VAULT_OCCUPIED`). The first import (no ledger): delete the `stateDir` files and the new vault item and import again. The first import of a new lane when other lanes already share the `stateDir`: keep the shared ledger; once no seat command is running, delete only that lane's `journal.<id>.json` and the new vault item, and import again. |
+| `import-read`, `import-vault`, `import-commit` | Unchanged. The vault item of the account being imported may exist. | Not the first import: `resolve --lane-account <ledger's lane account>`, then, if `status` lists `claude-rotator-seat:<id>` for the account being imported, delete that item with Keychain Access and import it again (otherwise `import` refuses with `VAULT_OCCUPIED`). The first import (no ledger): delete the `stateDir` files and the new vault item and import again. The first import of a new lane when other lanes already share the `stateDir`: keep the shared ledger. If `status` does not list that lane yet, once no seat command is running (remove a dead `seat.lock` as described above for `LOCKED`), delete only that lane's `journal.<id>.json` and the new vault item, and import again. If `status` already lists the lane, do not delete the vault item; run `resolve --lane-account <ledger's lane account> --apply` for that lane. |
 | `backup-outgoing`, `compare-lane` | Still the outgoing account. | `resolve --lane-account <outgoing>`. |
 | `write-lane` | The outgoing account, or already the incoming one if the stop came right after the lane write. | `resolve --lane-account <incoming>` first; if the server names another account (`IDENTITY_MISMATCH`), `resolve --lane-account <outgoing>`. |
 | `verify-lane`, `write-metadata` | Credential may already be the incoming account's; the display file may still show the outgoing one. | `status` shows the lane's modification time; run `resolve` with the account the server confirms (try the incoming one first). |
