@@ -13972,12 +13972,14 @@ describe('session affinity persistence and reload', () => {
   });
 
   it('keeps secrets, account mail addresses, the raw session id and gen out of the saved state', async () => {
-    const { ask, persisted } = await startPersisting();
+    const { ask, persisted, proxy } = await startPersisting();
 
     await ask({ sid: RAW_SESSION_ID });
     await ask({ sid: OTHER_SESSION_ID });
+    await proxy.server.flushState();
 
     const saved = persisted.at(-1);
+    assert.equal(saved.sessionAffinity.entries.length, 2);
     const text = JSON.stringify(saved);
     for (const forbidden of [
       RAW_SESSION_ID,
@@ -14074,7 +14076,9 @@ describe('session affinity persistence and reload', () => {
     const first = await startPersisting();
     await first.ask({ sid: RAW_SESSION_ID });
     await first.ask({ sid: OTHER_SESSION_ID });
+    await first.proxy.server.flushState();
     const saved = first.persisted.at(-1);
+    assert.equal(saved.sessionAffinity.entries.length, 2);
     assert.deepEqual(first.seen, ['Bearer token-acct_a', 'Bearer token-acct_b']);
 
     const second = await startPersisting({ savedState: saved });
@@ -14363,7 +14367,7 @@ describe('session affinity persistence and reload', () => {
   });
 
   it('a reload from off to on starts from an empty table and begins binding', async () => {
-    const { ask, seen, reload, holder, logLines, persisted } = await startPersisting({
+    const { ask, seen, reload, holder, logLines, persisted, proxy } = await startPersisting({
       reloadable: true,
       sessionAffinity: null,
     });
@@ -14375,6 +14379,7 @@ describe('session affinity persistence and reload', () => {
     assert.equal((await reload()).status, 200);
     await ask({ sid: RAW_SESSION_ID });
     await ask({ sid: RAW_SESSION_ID });
+    await proxy.server.flushState();
 
     assert.equal(eventLines(logLines, 'affinity_bind').length, 1);
     assert.deepEqual(seen.slice(1), ['Bearer token-acct_a', 'Bearer token-acct_a']);
@@ -14837,7 +14842,7 @@ describe('session affinity status section and event history', () => {
   });
 
   it('starts persisting the events when a reload turns the mode on', async () => {
-    const { ask, reload, holder, persisted } = await startStatus({
+    const { ask, reload, holder, persisted, proxy } = await startStatus({
       reloadable: true,
       sessionAffinity: null,
     });
@@ -14848,8 +14853,9 @@ describe('session affinity status section and event history', () => {
 
     assert.equal((await reload()).status, 200);
     await ask({ sid: RAW_SESSION_ID });
+    await proxy.server.flushState();
 
-    assert.ok(Array.isArray(persisted.at(-1).events));
+    assert.ok(persisted.at(-1).events.some(event => event.type === 'proxy-request'));
   });
 });
 

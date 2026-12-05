@@ -676,6 +676,9 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 **表は単一プロセス前提です。** 1つの `runtime-state.json` を複数の claude-rotator プロセスで共有する構成は**非対応**です（最後に書いたプロセスの表だけが残ります）。1台につき常駐 server 1つで使ってください。
 
 **`runtime-state.json` の書き込み方式の変更は `mode` に連動しません。** 本機能の追加にあわせて、`runtime-state.json` は「一時ファイルへ書く → `fsync` → `rename` → 親ディレクトリを `sync`」（パーミッションは `0600`）の順で保存するようになりました。電源断やカーネルパニックで直前の保存がまるごと失われることを防ぐためで、**同じ書き込み経路を共有するアカウント台帳の保存も同時に耐久化されます。** この結線は `mode` の値を見ないため、**`mode` を `"off"` に戻しても、`POST /internal/reload` を呼んでも残ります**（切戻しで消える変更ではありません）。書き込む内容は変わらないので `runtime-state.json` の中身は現行と同一で、`fsync` が2回増える分だけ1回の保存にかかる時間が延びます。
+通常の要求完了による保存は5秒ごとにまとめます。エラー応答、現在の口座の切り替え、上流から一度でもエラーを受けた要求、途中で口座に停止の印を付けた・送り先を乗り換えた要求、保存対象のセッションの割り当てを新しく作った・替えた要求は、完了時にすぐ保存します。明示的な保存操作でもすぐに書き込みます。`POST /internal/reload` では、セッションの割り当てや認証の照合結果など、保存する状態が変わった場合に書き込みます。使用量のポーリングが有効な場合は、再読込に伴う使用量の更新でも保存します。こうした保存が発生しない再読込では、保存待ちの使用量は次の保存まで待ちます。サーバーが動いている間に書き込みが失敗した場合は、次の保存間隔で再試行します。
+
+終了の合図（`SIGINT`・`SIGTERM`）を受けると、サーバーを閉じる前後の書き切りとサーバーを閉じる処理を、それぞれ最大5秒まで待ちます。プロセスは最初の合図から最大8秒で終了し、Linux の常駐サービス（systemd）の停止猶予10秒に収まります。全体の期限に達するか、終了処理中に2回目の合図を受けると、その場で終了します。異常終了やこれらの即時終了では、保存待ちの変化、処理中の要求の変化、書き込みが完了していない変化を失うことがあります。サーバーを閉じる段の期限（既定5秒）に達すると、全体の期限より前でも処理中の要求の接続を切るため、その要求の変化を失うことがあります。サーバーを閉じた後の最後の書き込みが失敗した場合は、再試行せずに終了し、その変化を失うことがあります。通常の集約間隔は5秒ですが、書き込みが遅れたり失敗が続いたりすると、未保存の期間はそれより長くなることがあります。ファイルには最後に置き換えた完全な状態が残ります。
 
 #### セッションの表示用ファイル（`sessionAffinity.viewFile`）
 
@@ -857,7 +860,7 @@ scripts/cache-report.sh --by sid --json            # 機械可読。--log <path>
 ```
 
 - `requestLog.enabled`（既定 `true`）: 追記の有無。`false` にすると `proxy` 行は追記が1バイトも無い従来の形へ戻ります。**usage の集計そのものはこの設定に関係なく動きます。**
-- `requestLog.sessionFromBody`（既定 `false`）: `x-claude-code-session-id` ヘッダが無いときに、要求本文の `metadata.user_id` から session id を拾うかどうか。要求ごとに JSON 解析が1回増えるので、既定では行いません。
+- `requestLog.sessionFromBody`（既定 `false`）を `true` にすると、`x-claude-code-session-id` ヘッダから有効な値を取れないときに、要求本文の `metadata.user_id` から session id を拾ってログに使います。通常の要求では、振り分け時に保持した結果を再利用するため、本文の JSON 解析は増えません。`model` が256文字を超える場合や、本文が通常の `Buffer` でない場合など、結果を再利用できなければ、ログ用に本文を再解析することがあります。
 - `requestLog.maxBodyBytes`（既定 16 MiB・1 MiB〜64 MiB）: 解析する応答本文の上限。超えた応答は `usageParse=too-large` になります。
 - `upstream.dropUndecodableAcceptEncoding`（既定 `true`）: 下の「圧縮応答の扱い」を参照。
 - `logMaxBytes`（既定 32 MiB・1 MiB〜256 MiB）: `server.log` のローテーション閾値。
@@ -2300,6 +2303,9 @@ The three values of `mode`:
 **The table assumes a single process.** Sharing one `runtime-state.json` between several claude-rotator processes is **not supported** (only the table of whichever process wrote last survives). Run one resident server per machine.
 
 **The change to how `runtime-state.json` is written does not follow `mode`.** Alongside this feature, `runtime-state.json` is now saved as "write a temporary file → `fsync` → `rename` → `sync` the parent directory" (with `0600` permissions), so a power loss or a kernel panic can no longer lose the previous save wholesale. **The account ledger shares the same writer, so it becomes durable at the same time.** That wiring never looks at `mode`, so **it stays in place after you set `mode` back to `"off"` and after `POST /internal/reload`** — it is not one of the changes a rollback removes. What is written is unchanged, so the contents of `runtime-state.json` stay identical to today; each save just costs two more `fsync` calls.
+Routine saves triggered by completed requests are batched every five seconds. The proxy saves immediately when a request finishes if it returned an error, changed the current account, received any upstream error response, marked an account unavailable, switched the account used for forwarding, or created or changed a session assignment configured for persistence. Explicit save operations also write immediately. `POST /internal/reload` saves when persisted state changes, such as session assignments or credential reconciliation results. When usage polling is enabled, the usage refresh during reload also saves. A reload that triggers neither save leaves pending usage changes until the next save. While the server is running, a failed write is retried after the next save interval.
+
+On `SIGINT` or `SIGTERM`, the proxy waits up to five seconds per shutdown stage to flush pending changes, close the server, and flush again. The process exits within eight seconds of the first signal, inside the Linux systemd service's ten-second stop timeout. Reaching the overall deadline or receiving a second signal during shutdown exits the process immediately. These immediate exits and abrupt exits can lose changes waiting to be saved, changes from requests still in progress, and writes that did not finish. If closing the server reaches its own deadline (five seconds by default), the proxy cuts connections for in-flight requests even before the overall deadline, and changes from those requests may be lost. If the final write fails after the server closes, the proxy exits without retrying and those changes may be lost. The usual batching interval is five seconds, and a slow writer or repeated failures can leave a longer period of changes unsaved. The file retains the last complete state renamed into place.
 
 ##### Session display file (`sessionAffinity.viewFile`)
 
@@ -2413,6 +2419,8 @@ scripts/cache-report.sh --since 1h                 # by model (default)
 scripts/cache-report.sh --since 1d --by account    # by account ID (the email address with symbols replaced); also sid / none
 scripts/cache-report.sh --by sid --json            # machine-readable; --log <path> reads another file
 ```
+
+Set `observability.requestLog.sessionFromBody` (default `false`) to `true` to use the session ID from `metadata.user_id` in the request body for logging when `x-claude-code-session-id` provides no usable value. For ordinary requests, logging reuses the result saved during routing without parsing the body again. When the result cannot be reused, such as when `model` is longer than 256 characters or the body is not a plain `Buffer`, logging may parse the body again.
 
 Only when an upstream response carries a usage-limit grace header (`anthropic-ratelimit-unified-grace-5h-utilization` / `anthropic-ratelimit-unified-grace-7d-utilization`), five more fields are appended at the end of the proxy line: `g5h` / `g7d` (the 5-hour / 7-day grace utilization; `-` for the one that is missing), `ustat` (`anthropic-ratelimit-unified-status`), `ovs` (`anthropic-ratelimit-unified-overage-status`), and `ovu` (`anthropic-ratelimit-unified-overage-in-use`); `ustat` / `ovs` / `ovu` are `-` when their header is absent. When neither grace header is present (or neither is a number), nothing is appended and the line is byte-for-byte unchanged. Like the cache fields, they are written only while `observability.requestLog.enabled` is `true` (the default).
 
