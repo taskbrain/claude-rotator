@@ -7,7 +7,7 @@ claude-rotator のプロキシ（`ANTHROPIC_BASE_URL`）へ送る形。`ANTHROPI
 - ログインは本番と別の設定フォルダ（`CLAUDE_CONFIG_DIR`、既定 `~/.claude-rotator-test-4`）に保存する。
   本番の `~/.claude` とそのログインには触れない。
 - 推論はプロキシが選んだ口座で処理される（口座の共有はそのまま）。
-- 起動: `scripts/launch-subscription-via-proxy.sh`（`check` / `login` / `proxy` / `direct` / `settings-json`）。
+- 起動: `scripts/launch-subscription-via-proxy.sh`（`check` / `login` / `proxy` / `direct` / `standard` / `settings-json`）。
   **macOS 専用**（Keychain の `security`、`nc -G`、`stat -f` を使う）。
 - 設定フォルダは、まだ無い部分も含めて実体のパスを確かめ、本番の `~/.claude`・`~/.config/claude-rotator`・`~/.config`・`~` を
   指すときは止める（シンボリックリンク経由・`.`・`..` を含むパス、大文字小文字だけが違う綴りも止める）。
@@ -149,3 +149,18 @@ curl -s http://127.0.0.1:37891/internal/health | jq .unattributedRateLimitCap   
 - 新しい照会の開始は、口座ごとに直近1時間で12回まで。進行中の照会に合流するのは数えない。
   429 の見出しの時点と、実際に照会を始める時点の両方で確かめる。
 - 照会しなかったときは `reactive-quota-confirmation ... result=skipped reason=recent-not-exhausted|recent-failure|recent-undecided|hourly-limit`。
+
+## 普段の起動にする（standard）
+
+`launch-subscription-via-proxy.sh standard` は、案④を普段の設定（`~/.claude`）のまま起動する。MCP・プラグイン・hooks・statusLine・claude.ai のコネクタの認証は、普段のものをそのまま使う。
+
+- 段A（ファイルは変えない）: `standard` で起動する。起動時に `--settings '{"env":{"ANTHROPIC_AUTH_TOKEN":"","DISABLE_FEEDBACK_COMMAND":"1"}}'` を渡す。これで settings.json の env が入れるトークンをこのセッションだけ空にし、/feedback を止める。`CLAUDE_CONFIG_DIR` は外す。試験用フォルダの確かめはしない。`--settings` を呼び出し側から渡すことはできない。
+- 合否の確かめ（段Bの前に必ず行う）:
+  1. /status に「Claude Ultra account」などのサブスクリプションが出て、API Usage Billing が出ない。
+  2. 小さなプロンプトを送ると、server.log に 200 が出て、口座は Rotator が選んだものになっている。
+  3. /mcp に claude.ai のコネクタが出る。
+  4. /feedback が無効になっている。
+  5. このセッションの server.log の path を集計し直す。
+- 段B: zsh の別名 `claude` を `standard` に向ける。戻すときは、元の別名の1行に戻す。プロキシ停止中・`--settings` を使うとき・`claude update` などは `command claude` を使う。
+- `~/.claude/settings.json` の `ANTHROPIC_AUTH_TOKEN` は外さない。Rotator 本体は起動時と reload 時にこのキーの有無を読み、Claude Code の今のログインの資格を読んでよいか（allowLiveClaudeCodeCredentials）を決める（`src/cli.js` の `claudeLoginOverrideSource`）。値が起動時と変わると、/internal/reload は 409 になり、再起動が要る（`src/proxy-server.js`）。
+- 規約上、Rotator が複数口座の資格を保管し差し替えることの位置づけは要確認（案④にしても変わらない）。
