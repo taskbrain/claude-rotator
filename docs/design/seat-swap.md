@@ -1,6 +1,7 @@
 # Seat swap: switching accounts inside the official client's own login
 
 Status: opt-in, off by default, macOS only. The proxy mode is unchanged.
+Automatic switching (`seat watch`) is off unless a lane enables it.
 
 ## What it is
 
@@ -26,13 +27,21 @@ moved, compared and stored: any other member (for example credentials of MCP
 servers) stays in the lane with the value it has when the lane is written, and
 never enters a vault item.
 
+> **Never let two places hold the same login.** A refresh token rotates when
+> it is used: when two copies of one login exist (the proxy and a seat swap
+> account, two seat swap accounts, or a seat swap account and the directory
+> it was imported from), whichever refreshes first invalidates the other.
+> Log every seat swap account in separately, never import into the proxy a
+> login that seat swap holds, and never start Claude Code again in a
+> directory an account was imported from.
+
 Seat swap never refreshes a token itself. The official client keeps
 refreshing the credential in the lane on its own schedule; seat swap accepts
 those refreshes and saves them back to the right account after the server has
 confirmed whose account the new token is (see below). Network requests are
 made only for that confirmation (`/api/oauth/profile`, with the token being
-checked) and for usage (`/api/oauth/usage`, by `next`, `switch --auto`, and
-`switch` for the outgoing account).
+checked) and for usage (`/api/oauth/usage`, by `next`, `switch --auto`,
+`watch`, and `switch` for the outgoing account).
 
 ## Enabling it
 
@@ -71,8 +80,70 @@ The file is named with `--config <path>` or `CLAUDE_ROTATOR_SEAT_CONFIG`. If
   with `quarantine-` or `previous-`.
 - Optional: `acceptRefresh` (default `true`), `marginMs` (default and minimum
   30 minutes), `watchMs` (default 120 s, minimum 60 s), `pollMs` (default and
-  minimum 1 s), and `selection: { "order": "reset-first" | "required-pace",
-  "fiveHourWindow": true | false, "modelFamily": "fable" }`.
+  minimum 1 s), `selection: { "order": "reset-first" | "required-pace",
+  "fiveHourWindow": true | false, "modelFamily": "fable" }`, and `auto` (see
+  *Automatic switching*).
+
+### Several lanes
+
+One configuration can serve several lanes. Instead of `lane`,
+`initialAccount` and `auto`, write `lanes`; accounts are still defined once in
+`accounts`, and each lane lists the accounts it may use:
+
+```json
+{
+  "authMode": "seat-swap",
+  "seatSwap": {
+    "acct": "<your macOS user name>",
+    "stateDir": "<absolute path, mode 0700>",
+    "accounts": {
+      "work": { "source": "lane" },
+      "research": { "source": "lane" },
+      "spare": { "sourceDir": "<absolute path>" },
+      "personal": { "sourceDir": "<absolute path>" }
+    },
+    "lanes": [
+      { "id": "main", "lane": { "configDir": "<absolute path>" }, "accounts": ["work", "spare", "personal"],
+        "initialAccount": "work", "auto": { "enabled": true } },
+      { "id": "side", "lane": { "configDir": "<absolute path>" }, "accounts": ["research", "spare"],
+        "initialAccount": "research" }
+    ]
+  }
+}
+```
+
+- Each lane has an `id` (letters, digits, `_` and `-`, up to 32), a `lane`
+  (`{}` or `{ "configDir": … }`), at least two `accounts` and an
+  `initialAccount` from that list. Ids, directories and starting accounts
+  must all differ, and `lane` together with `lanes` is a configuration error.
+- `"source": "lane"` means the lane whose `initialAccount` the account is.
+  Such an account is imported through that lane.
+- **An account is never in two lanes at once.** The lanes share one
+  `stateDir`, one lock and one ledger. Before a lane is written, under the
+  lock, the accounts that are busy elsewhere are worked out: every other
+  lane's account, the accounts another lane has marked for review, the
+  starting account of a lane that was never imported (it is still in that
+  lane), and the account named by another lane's unfinished operation (all
+  of that lane's accounts when its journal cannot be read). `next` and
+  `switch --auto` never propose them (`usage: "other-lane"`), and
+  `switch --to`, `resolve` and `import` refuse them with `ACCOUNT_BUSY`.
+  Because the choice is made and written under the same lock, two lanes that
+  choose at the same time never take the same account.
+- An account shared by two lanes is imported once, through either lane.
+- A review mark set by one lane never lands on the account another lane is
+  using, so a stop in one lane does not block the other lane's account.
+- Lanes can be added. A lane that has been imported cannot be removed from
+  `lanes` (every command would stop with `HUMAN_REVIEW`); set its
+  `auto.enabled` to `false` instead.
+- Every lane has its own journal (`journal.<id>.json`); a lane that stops or
+  needs review blocks only itself.
+- With more than one lane, `import`, `switch`, `next` and `resolve` need
+  `--lane <id>` (`LANE_REQUIRED` otherwise). `status` without `--lane`
+  describes every lane.
+- The single-lane form is still accepted unchanged. Its ledger keeps its
+  form; if the same `stateDir` is later used with `lanes`, the ledger is moved
+  into the shared form (names, counters and times only) for the lane with the
+  same Keychain item, provided its journal is finished.
 
 ## Commands
 
@@ -84,7 +155,11 @@ claude-rotator seat switch --to personal [--apply]
 claude-rotator seat next [--apply]
 claude-rotator seat switch --auto [--apply]
 claude-rotator seat resolve --lane-account <id> [--apply]
+claude-rotator seat watch [--once] [--apply]
 ```
+
+Every command takes `--lane <id>` (the single-lane form's lane is
+`default`).
 
 Without `--apply`, `import`, `switch`, `next` and `resolve` only print a plan:
 no Keychain item is created or read and no file is written. `status` reads
@@ -117,7 +192,74 @@ unknown until it is observed again. An account at or above the 99%
 line, and an account with neither a fresh nor a saved reading, are never
 proposed. When nothing can be proposed, `next` and `switch --auto` return
 `no-candidate` (exit status 2). `switch --auto` switches to the proposal, or
-reports `unchanged`. There is no background loop.
+reports `unchanged`. It chooses under the `stateDir` lock. `seat watch`
+(below) repeats this on its own when a lane approaches its limit.
+
+## Automatic switching (`seat watch`)
+
+`seat watch` is off unless a lane has `auto.enabled: true`:
+
+```json
+"auto": { "enabled": true, "threshold": 0.95, "minDwellMs": 1800000, "maxSwitchesPerHour": 2,
+  "backoffBaseMs": 60000, "backoffMaxMs": 1800000, "pollMs": 300000 }
+```
+
+- `threshold` (default and maximum: the 99% line): the lane moves on when any
+  counted window of its account reaches it — the weekly window, the
+  five-hour window (with `selection.fiveHourWindow`) and the weekly window of
+  `selection.modelFamily`. Accounts at or above it are not moved to either.
+  A value above the 99% line is a configuration error.
+- `minDwellMs` (default 30 minutes): no move sooner than this after the
+  lane's last switch (by hand or automatic).
+- `maxSwitchesPerHour` (default 2, at most 12).
+- `backoffBaseMs`, `backoffMaxMs` (defaults 1 minute and 30 minutes): the wait
+  after a refusal that can be retried, doubling each time.
+- `pollMs` (default 5 minutes, minimum 1 minute): time between cycles.
+
+Each cycle reads the lane account's usage the way `next` does. Below the
+threshold, or when its usage cannot be read, nothing happens. At or above it,
+the next account is chosen as `switch --auto` chooses it and the switch runs
+with every check described in *How a switch works* (and the minimum stay and
+hourly cap are checked under the same lock). When there is no candidate, the
+lane stays where it is; the watch never makes an account go past its limit.
+
+- `--once` runs one cycle; otherwise it runs until SIGINT or SIGTERM. A
+  signal lets the operation in progress finish and stops before the next one;
+  a second signal interrupts that operation at its next stage boundary, as it
+  would interrupt `switch`.
+- Without `--apply` it reads the stored logins and usage and prints what it
+  would do (`would-switch`, `below-threshold`, …); it writes nothing.
+- It prints one JSON line per lane and cycle — lane id, decision, the lane
+  account's highest counted use rounded to two decimals, the account it
+  moved from and to, and a refusal code — and, with `--apply`, keeps the same
+  lines in `watch-events.jsonl` in `stateDir`. No token, e-mail address or
+  display name appears.
+- A refusal that leaves nothing to review (`EXPIRY_UNSAFE`,
+  `PROFILE_UNAVAILABLE`, `DISPLAY_LOCK_BUSY`, `LOCKED`, `ACCOUNT_BUSY`, a
+  Keychain failure, a concurrent change before the first write, an
+  unexpected failure (`OPERATION_FAILED`), and the configuration states that
+  are refused before the store is read: `INVALID_CONFIG` while the file is
+  being edited, `DISABLED` when `auto` was turned off, and
+  `INITIAL_IMPORT_REQUIRED`) is retried after the back-off, and keeps being
+  retried while it lasts. After a refusal, the lane's state is checked: an
+  unfinished journal, a review mark, or a `stateDir` lock whose process is
+  gone stops the lane. Anything else that needs a person — quarantine, an
+  identity mismatch, an override in `settings.json`, any other refusal —
+  stops it too: the reason is written to
+  `watch-stop.json` (`watch-stop.<id>.json` with several lanes) and shown by
+  `seat status` as `watchStop`. Other lanes go on. The lane is taken up again
+  only after `seat resolve` for that lane.
+- The watch never refreshes a token. It writes only what `switch` writes (the
+  lane's Keychain item, `oauthAccount` in the display file, the vault items,
+  the ledger, the journal and the event log) and its own records
+  (`watch-events.jsonl`, `watch-stop*.json` and `watch.lock`, which keeps one
+  watch per `stateDir`; a lock whose process is gone is replaced).
+- It does not install itself anywhere. To keep it running, start
+  `claude-rotator seat watch --apply` from a terminal or a service manager of
+  your choice. A switch takes `watchMs` (two minutes by default) after the
+  lane is written; a service manager that kills the process sooner after
+  SIGTERM can stop it in the middle and leave an unfinished journal, which
+  then needs `resolve`. Allow it at least `watchMs` plus a minute to exit.
 
 ## How a switch works
 
@@ -239,21 +381,79 @@ Seat swap uses its own Keychain names (`claude-rotator-seat:<account>`,
 never reads or writes the proxy's configuration or its accounts. The proxy
 service may keep running.
 
-**Do not let the proxy and seat swap hold the same login.** A refresh token
-rotates when it is used: if the proxy's registered account and a seat swap
-account came from the same login, whichever refreshes first invalidates the
-other's copy. Log each seat swap account in separately (step 3 below), and do
-not import into the proxy (`login`, `use-current`, `import-current`) a login
-that seat swap holds.
+**Do not let the proxy and seat swap hold the same login** (see the note at
+the top). Do not import into the proxy (`login`, `use-current`,
+`import-current`) a login that seat swap holds.
+
+### Lanes that route through the proxy are refused
 
 While `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`,
 `CLAUDE_CODE_OAUTH_TOKEN` or a provider switch is set in the lane's
-`settings.json` `env` or in the current environment, Claude Code does not use
-its stored login, so moving it would change nothing. `status` and the plans
-report the key names found (never their values), and `import` and `switch`
-refuse with `PROXY_ENV_ACTIVE`. An unreadable `settings.json` counts as set.
+`settings.json` `env` or in the current environment, `import`, `switch`,
+`next`, `resolve --apply` and `watch` refuse with `PROXY_ENV_ACTIVE` (the
+switch checks again under the lock, and the watch on every cycle). `status`
+and the plans report the key names found, never their values. An unreadable
+`settings.json` counts as set.
+
+The reason: with only `ANTHROPIC_BASE_URL` set, Claude Code still uses the
+lane's stored login for its own requests (usage, profile, connectors), but
+its inference requests go to the proxy, which replaces the credential with
+one of its own accounts. The login in such a lane is your own, used together
+with the proxy. Moving another account into it would not change the account
+used for inference; it would only overwrite your login. Seat swap therefore
+never writes to such a lane, and it never edits `settings.json` to remove or
+restore the override.
+
+### Remote Control
+
+Remote Control needs Claude Code to talk to `api.anthropic.com` directly, so
+it does not work in a lane routed through the proxy, but it does in a seat
+swap lane (no override). A switch changes the account of every session that
+uses the lane, Remote Control sessions included. What happens to an open
+Remote Control connection when the lane's account changes has not been
+verified: for a lane you use with Remote Control, keep `auto.enabled: false`,
+or expect to reconnect after a switch.
+
+## Running seat swap next to the proxy
+
+You can keep the proxy (its service, port and any relay from other machines)
+exactly as it is and give seat swap lanes of their own: separate
+`CLAUDE_CONFIG_DIR` directories without the proxy's override. Nothing below
+stops or reconfigures the proxy.
+
+1. **One trial lane, two accounts, switched by hand.** Create a directory for
+   the lane and one for a second account. Log each in with
+   `CLAUDE_CONFIG_DIR=<dir> claude` and `/login` (two logins that are not
+   registered in the proxy). Check that the lane's `settings.json` has no
+   override. Write a configuration with that lane (`configDir`), run
+   `seat status`, import both accounts (*Moving from the proxy*, steps 4–5),
+   then `seat switch --to <other> --apply`.
+   *Check:* `seat status` is healthy and `/usage` in a session of that lane
+   shows the other account. *Undo:* switch back with `seat switch`.
+2. **Same lane, one watch cycle.** Add `"auto": { "enabled": true }` (in the
+   single-lane form as `seatSwap.auto`, next to `lane`; with `lanes`, in the
+   lane's entry, not inside its `lane` object), run `seat watch --once` (prints what it would do, writes nothing),
+   then `seat watch --once --apply`.
+   *Check:* the printed decision and `watch-events.jsonl`; `seat status`
+   shows no `watchStop`. *Undo:* set `auto.enabled` to `false`.
+3. **Optional: keep the watch running.** Start `seat watch --apply` and leave
+   it. *Check:* new lines in `watch-events.jsonl` every `pollMs`. *Undo:*
+   stop it with Ctrl-C or SIGTERM; it finishes the operation in progress.
+4. **More lanes.** Move to the `lanes` form (*Several lanes*): keep the trial
+   lane as one entry, add another lane with its own directory and starting
+   account, and list the accounts each lane may use.
+   *Check:* `seat status` lists every lane and no account appears as the
+   lane account of two lanes. *Undo:* keep the lane in `lanes`, set its
+   `auto.enabled` to `false` and stop using its directory. A lane that has
+   been imported cannot be removed from `lanes`: the shared ledger would no
+   longer match the configuration and every command would stop with
+   `HUMAN_REVIEW`.
 
 ## Moving from the proxy to seat swap
+
+This moves a lane that the proxy currently routes (for example the default
+lane) to seat swap and stops the proxy for it. To keep the proxy, use
+*Running seat swap next to the proxy* instead.
 
 1. Stop routing Claude Code through the proxy. `claude-rotator uninstall`
    stops the service and restores the `settings.json` of the configuration
@@ -300,7 +500,8 @@ then switch again (the refresh is accepted after the profile check).
 2. Run `claude-rotator install` again, with `CLAUDE_CONFIG_DIR` set as in
    step 1 of the migration for a lane with `configDir`. It writes the proxy
    entries into that `settings.json` and starts the service; from then on
-   `seat import` and `seat switch` refuse with `PROXY_ENV_ACTIVE`. Check with
+   the seat commands that write (and `next` and `watch`) refuse with
+   `PROXY_ENV_ACTIVE`. Check with
    `seat status` that `proxyEnv.settings` lists them.
 3. Set `authMode` back to `"proxy"` (or remove the seat configuration). The
    vault items stay in the login Keychain until you delete them with Keychain
@@ -337,7 +538,9 @@ gone. Another run cannot replace an existing lock, so nothing changes it in
 between; a second `resolve` meanwhile is refused with `LOCKED`. If a reclaim
 lock is left behind (the `resolve` that took it stopped), everything stays
 `LOCKED`: check that no seat command is running and delete `seat.lock.reclaim`
-and, if its process is gone, `seat.lock` in `stateDir` by hand. A display
+and, if its process is gone, `seat.lock` in `stateDir` by hand. `resolve`
+also removes the lane's `watch-stop*.json`, so `seat watch` takes the lane up
+again. With several lanes, the journal of each lane is `journal.<id>.json`. A display
 file lock is never removed by `resolve`; it is waited for
 (`DISPLAY_LOCK_BUSY`).
 Quarantine items are kept and listed in the ledger;
@@ -407,6 +610,10 @@ ledger is unreadable, log in again with `/login` and start over with a new
 - Whether macOS asks for Keychain access the first time `security` reads or
   updates an item depends on the item's access control and has not been
   verified on every system.
+- Two `seat watch` processes started at the same moment over a `watch.lock`
+  whose process is gone can both run. Every switch is still decided and
+  written under the `stateDir` lock, so they cannot both move a lane or put
+  an account in two lanes; their event lines may interleave.
 - Values are written through `security -i`, whose input line length may be
   limited. A large lane item (for example one that also holds credentials for
   MCP servers) may fail to be written; the failure is detected when the value
