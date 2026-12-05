@@ -1704,14 +1704,14 @@ describe('no-raw-session-id-in-logs', () => {
     cleanupAfterTest(async () => rm(dir, { recursive: true, force: true }));
     const statePath = join(dir, 'runtime-state.json');
 
-    const { proxy, writes } = await startStickyProxy({
+    const { proxy } = await startStickyProxy({
       upstream,
       sessionAffinity: { mode: 'on' },
       statePath,
     });
     assert.equal((await askSession(proxy, { sid: STICKY_SESSION_ID, model: 'claude-sonnet-4' })).status, 200);
     assert.equal((await askSession(proxy, { sid: STICKY_OTHER_SESSION_ID, model: 'claude-sonnet-4' })).status, 200);
-    assert.ok(await waitForCount(writes, 2), `保存が2回に達しない（実測 ${writes.length} 回）`);
+    await proxy.server.flushState();
 
     const stateFile = await readFile(statePath, 'utf8');
     const saved = JSON.parse(stateFile);
@@ -2031,16 +2031,6 @@ function askSession(proxy, { sid = null, model = 'claude-sonnet-4', headers = {}
   });
 }
 
-// 保存は応答の送出より後に走る（`persistState()` は要求ハンドラの末尾で await される）。
-// 実ファイルを読む前に、期待する回数ぶん書き終わったことを待つ。
-async function waitForCount(list, target, timeoutMs = 3000) {
-  const startedAt = Date.now();
-  while (list.length < target && Date.now() - startedAt < timeoutMs) {
-    await new Promise(done => setTimeout(done, 5));
-  }
-  return list.length >= target;
-}
-
 async function startStickyProxy({
   upstream,
   sessionAffinity = undefined,
@@ -2144,10 +2134,8 @@ async function runAffinityProcess({ upstream, sessionAffinity, statePath, savedS
     const response = await askSession(proxy, { sid, model });
     assert.equal(response.status, 200, `${model} の要求が偽上流まで通ること`);
   }
-  assert.ok(
-    await waitForCount(writes, STICKY_REQUESTS.length),
-    `runtime-state.json の書き込みが ${STICKY_REQUESTS.length} 回に達しない（実測 ${writes.length} 回）`,
-  );
+  await proxy.server.flushState();
+  assert.deepEqual(writes.at(-1)?.accounts, accountManager.exportState().accounts);
 
   const final = await observeStatus(proxy);
   return {

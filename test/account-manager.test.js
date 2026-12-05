@@ -1116,6 +1116,34 @@ describe('AccountManager', () => {
     });
   });
 
+  it('counts a new token stop behind a scoped weekly stop without counting reads or recovery', () => {
+    let now = 1000;
+    const manager = new AccountManager({
+      accounts: [{ id: 'sample-a' }],
+      switchThreshold: 1,
+      now: () => now,
+    });
+    manager.applyUsage('sample-a', {
+      scoped_weekly: [{ key: 'fable', utilization: 1, resets_at: '1970-01-01T00:00:10Z' }],
+    });
+    const { events } = manager.getStatus();
+    assert.equal(events.filter(event => event.type === 'quota-exhausted').length, 1);
+    const version = manager.accountStopVersion;
+    manager.updateQuota('sample-a', {
+      'anthropic-ratelimit-tokens-limit': '1000',
+      'anthropic-ratelimit-tokens-remaining': '0',
+      'anthropic-ratelimit-tokens-reset': '1970-01-01T00:00:20Z',
+    });
+    assert.equal(manager.accountStopVersion, version + 1);
+    assert.deepEqual(manager.getStatus().events, events);
+    assert.equal(manager.accountStopVersion, version + 1);
+
+    now = 10_000;
+    const status = manager.getStatus();
+    assert.equal(status.accounts[0].unavailableReason.type, 'token_rate_limit_exhausted');
+    assert.equal(manager.accountStopVersion, version + 1);
+  });
+
   it('clears stale reset times from OAuth usage refresh payloads', () => {
     const manager = new AccountManager({
       accounts: [{ id: 'acct_1', name: 'a@example.com', type: 'oauth' }],
@@ -1527,7 +1555,7 @@ describe('AccountManager', () => {
       switchThreshold: 1,
       now: () => 1000,
     });
-    // scopedWeeklyQuotaUnavailableReason only ever returns the FIRST exhausted
+    // quotaUnavailableReason only ever returns the FIRST exhausted scoped
     // entry it finds; if an unrelated scoped cap comes first in the array, a
     // gate built on that single reason would never see the fable exhaustion
     // that follows it.

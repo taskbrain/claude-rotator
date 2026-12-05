@@ -85,6 +85,8 @@ import { normalizeSessionAffinity } from './session-affinity.js';
 const execFileAsync = promisify(execFile);
 const CURRENT_ACCOUNT_ID = 'current';
 const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
+// systemd の停止猶予（10秒）より短くし、強制終了までに余裕を残す。
+const DEFAULT_SHUTDOWN_TOTAL_MS = 8_000;
 const MACOS_HIDDEN_SERVICE_ACTION = '__macos-service-action';
 const CLAUDE_LOGIN_OVERRIDE_ENV_VARS = Object.freeze([
   ...CLAUDE_PROVIDER_OVERRIDE_ENV_VARS,
@@ -682,32 +684,77 @@ export function ensureCredentialRevisions(config, {
   return changed;
 }
 
-function waitForShutdown(server) {
-  return new Promise(resolve => {
-    const shutdown = () => {
-      closeServerWithDeadline(server).then(resolve);
+export function waitForShutdown(server, {
+  signals = process,
+  exit = code => process.exit(code),
+  timeoutMs = DEFAULT_SHUTDOWN_GRACE_MS,
+  totalTimeoutMs = DEFAULT_SHUTDOWN_TOTAL_MS,
+} = {}) {
+  return new Promise((resolve, reject) => {
+    let controller;
+    let totalTimer;
+    const forceExit = code => {
+      if (controller.signal.aborted) return;
+      clearTimeout(totalTimer);
+      controller.abort();
+      exit(code);
     };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
+    const shutdown = code => {
+      if (controller) {
+        forceExit(code);
+        return;
+      }
+      controller = new AbortController();
+      // サーバーを閉じた後の片付け中にも全体の期限を効かせる。
+      totalTimer = setTimeout(() => forceExit(code), totalTimeoutMs);
+      totalTimer.unref?.();
+      shutdownServer(server, { timeoutMs, signal: controller.signal }).finally(() => {
+        signals.removeListener('SIGINT', onInterrupt);
+        signals.removeListener('SIGTERM', onTerminate);
+      }).then(resolve, reject);
+    };
+    const onInterrupt = () => shutdown(130);
+    const onTerminate = () => shutdown(143);
+    signals.on('SIGINT', onInterrupt);
+    signals.on('SIGTERM', onTerminate);
   });
 }
 
-export function closeServerWithDeadline(server, timeoutMs = DEFAULT_SHUTDOWN_GRACE_MS) {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      server.closeAllConnections?.();
-      finish();
-    }, timeoutMs);
+export async function shutdownServer(server, { timeoutMs = DEFAULT_SHUTDOWN_GRACE_MS, signal } = {}) {
+  const flushState = async () => {
+    try {
+      await server.flushState?.();
+    } catch {
+      // 保存に失敗しても終了処理を続ける。
+    }
+  };
+  await waitForShutdownStep(flushState, timeoutMs, signal);
+  await closeServerWithDeadline(server, timeoutMs, signal);
+  await waitForShutdownStep(flushState, timeoutMs, signal);
+}
 
-    server.close(finish);
+export function closeServerWithDeadline(server, timeoutMs = DEFAULT_SHUTDOWN_GRACE_MS, signal) {
+  const close = () => new Promise(resolve => {
+    server.close(() => resolve());
     server.closeIdleConnections?.();
+  });
+  return waitForShutdownStep(close, timeoutMs, signal, () => server.closeAllConnections?.());
+}
+
+function waitForShutdownStep(run, timeoutMs, signal, onTimeout) {
+  if (signal?.aborted) return Promise.resolve();
+  const { promise: deadline, resolve: stop } = Promise.withResolvers();
+  signal?.addEventListener('abort', stop, { once: true });
+  const timer = setTimeout(() => {
+    onTimeout?.();
+    stop();
+  }, timeoutMs);
+  const work = Promise.resolve().then(() => {
+    if (!signal?.aborted) return run();
+  });
+  return Promise.race([work, deadline]).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
   });
 }
 
