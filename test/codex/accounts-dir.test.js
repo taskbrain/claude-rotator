@@ -316,16 +316,23 @@ test('a failure to make the link does not fail createAccountDir', async t => {
   assert.equal(await readFile(join(path, ACCOUNT_CONFIG_FILE_NAME), 'utf8'), ACCOUNT_CONFIG_TOML);
 });
 
-test('a link that would not reach the source is removed', async t => {
-  // accountsDir の親がリンクだと、字のままの `..` は実の場所から上へたどるので別のファイルに届く。
-  const { iso, source } = await withGlobalInstructions(t);
-  const elsewhere = join(iso.root, 'elsewhere', 'deep');
-  await mkdir(elsewhere, { recursive: true, mode: 0o700 });
-  await mkdir(join(iso.root, 'elsewhere', '.codex'), { mode: 0o700 });
-  await writeFile(join(iso.root, 'elsewhere', '.codex', 'AGENTS.md'), 'zz decoy\n', { mode: 0o600 });
-  await symlink(elsewhere, join(iso.home, 'linked'));
-  const accountsDir = join(iso.home, 'linked', 'accounts');
-  const path = await createAccountDir({ accountsDir, name: FIXED_NAME, env: iso.env });
-  assert.deepEqual(await readdir(path), [ACCOUNT_CONFIG_FILE_NAME]);
-  assert.equal(await readFile(source, 'utf8'), 'zz global instructions\n');
-});
+for (const withDecoy of [true, false]) {
+  test(`a link that would not reach the source is not made (${withDecoy ? 'it would reach another file' : 'it would reach nothing'})`, async t => {
+    // accountsDir の親がリンクだと、字のままの `..` は実の場所から上へたどるので、元とは別の所に届く。
+    const { iso, source } = await withGlobalInstructions(t);
+    const elsewhere = join(iso.root, 'elsewhere', 'deep');
+    await mkdir(elsewhere, { recursive: true, mode: 0o700 });
+    if (withDecoy) {
+      await mkdir(join(iso.root, 'elsewhere', '.codex'), { mode: 0o700 });
+      await writeFile(join(iso.root, 'elsewhere', '.codex', 'AGENTS.md'), 'zz decoy\n', { mode: 0o600 });
+    }
+    await symlink(elsewhere, join(iso.home, 'linked'));
+    const accountsDir = join(iso.home, 'linked', 'accounts');
+    let calls = 0;
+    const fileOps = { symlink: async (...args) => { calls++; return symlink(...args); } };
+    const path = await createAccountDir({ accountsDir, name: FIXED_NAME, env: iso.env, fileOps });
+    assert.equal(calls, 0, 'no link is made, so nothing has to be removed');
+    assert.deepEqual(await readdir(path), [ACCOUNT_CONFIG_FILE_NAME]);
+    assert.equal(await readFile(source, 'utf8'), 'zz global instructions\n');
+  });
+}

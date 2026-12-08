@@ -18,8 +18,8 @@
 // 例外のメッセージにはパスを入れない（口座のフォルダのパスをログへ出さない約束のため）。
 import { randomUUID as cryptoRandomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { mkdir, open, stat, symlink, unlink } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { mkdir, open, realpath, stat, symlink } from 'node:fs/promises';
+import { join, relative, resolve } from 'node:path';
 import { ensureDirectoryDurable } from '../json-file.js';
 import { ACCOUNT_CONFIG_TOML } from './account-config.js';
 import { assertPrivateDirectory } from './fsguard.js';
@@ -117,27 +117,24 @@ async function writeNewPrivateFile(path, text, openImpl) {
 // するため。相対にするのは、ホームごと別の場所へ移しても、口座のフォルダと元の位置関係が同じなら
 // 切れないようにするため。リンクの中身は realpath を通さず字のまま求めるので、元がリンクなら
 // そのリンクをたどる。
-// 元が普通のファイルとして読めない（無い・フォルダ・切れたリンク）、HOME が使えない、名前が既にある
-// （上書きも削除もしない）、張れない、のどれでも何もせずに進む。張った後に元と同じファイルへ届か
-// なければ（途中のフォルダがリンクで `..` の行き先がずれたときなど）、張ったばかりのリンクを外す。
+// 張る前に、口座のフォルダの実体から相対のパスをたどった先が元と同じファイルかを確かめ、同じと
+// 分かったときだけ、最後の操作としてリンクを作る（途中のフォルダがリンクだと、字のままの `..` が
+// 実体の側で別の場所へ届くため）。その名前の物を消すことは無い。
+// 元が普通のファイルでも普通のファイルへのリンクでもない、HOME が使えない、届かない、確かめられない、
+// 名前が既にある（symlink が失敗するので上書きしない）、張れない、のどれでも何もせずに進む。元の中身は
+// 読まない。
 async function linkGlobalInstructions(folder, env, symlinkImpl) {
-  const link = join(folder, GLOBAL_INSTRUCTIONS_FILE_NAME);
-  let source;
   try {
     const path = join(defaultCodexHome(env), GLOBAL_INSTRUCTIONS_FILE_NAME);
-    source = await stat(path);
+    const source = await stat(path);
     if (!source.isFile()) return;
-    await symlinkImpl(relative(folder, path), link);
+    const target = relative(folder, path);
+    const reached = await stat(resolve(await realpath(folder), target));
+    if (reached.dev !== source.dev || reached.ino !== source.ino) return;
+    await symlinkImpl(target, join(folder, GLOBAL_INSTRUCTIONS_FILE_NAME));
   } catch {
-    return;
+    // 置けなくても口座のフォルダの作成は続ける。
   }
-  try {
-    const reached = await stat(link);
-    if (reached.dev === source.dev && reached.ino === source.ino) return;
-  } catch {
-    // 届かないときは下で外す。
-  }
-  await unlink(link).catch(() => {});
 }
 
 /**
