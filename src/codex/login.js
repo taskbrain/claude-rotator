@@ -621,7 +621,7 @@ async function runNewLogin(options, env, deps, say) {
       plan = await preflight(options, env, deps);
       forwarding = forwardSignals(deps.signals);
       try {
-        await createAccountDir({ accountsDir: plan.config.accountsDir, name: plan.name, fileOps: deps.accountDirFileOps });
+        await createAccountDir({ accountsDir: plan.config.accountsDir, name: plan.name, env, fileOps: deps.accountDirFileOps });
       } catch (error) {
         folderCreated = error instanceof AccountsDirError && error.folderCreated;
         throw error;

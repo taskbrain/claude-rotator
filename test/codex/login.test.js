@@ -197,6 +197,24 @@ test('the first login creates the folder and the config with both gates false an
   assert.deepEqual(ctx.env, envBefore, 'the passed env is not changed');
 });
 
+for (const withSource of [true, false]) {
+  test(`a new login ${withSource ? 'links' : 'does not link'} AGENTS.md of the default Codex home when it is ${withSource ? 'present' : 'absent'}`, async t => {
+    const ctx = await setup(t);
+    if (withSource) {
+      await mkdir(join(ctx.iso.home, '.codex'), { mode: 0o700 });
+      await writeFile(join(ctx.iso.home, '.codex', 'AGENTS.md'), 'zz global instructions\n', { mode: 0o600 });
+    }
+    const result = await ctx.run(ARGS_A);
+    assert.equal(result.code, LOGIN_EXIT.ok, result.stderr);
+    const [account] = (await ctx.readRaw()).accounts;
+    assert.deepEqual(await listOrNull(account.codexHome), withSource ? ['AGENTS.md', 'auth.json', 'config.toml'] : ['auth.json', 'config.toml']);
+    if (withSource) {
+      assert.ok((await lstat(join(account.codexHome, 'AGENTS.md'))).isSymbolicLink());
+      assert.equal(await readFile(join(account.codexHome, 'AGENTS.md'), 'utf8'), 'zz global instructions\n');
+    }
+  });
+}
+
 test('the login child is the real codex by absolute path with the file store, shell off, the terminal and CODEX_HOME set to the new folder', async t => {
   const ctx = await setup(t);
   const result = await ctx.run(ARGS_A);
