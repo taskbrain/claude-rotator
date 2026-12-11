@@ -51,10 +51,16 @@ function cdatString(ms) {
   return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
 }
 
-// In-memory `security`. Items are keyed by service only, like the real lookups
-// that pass `-s` without `-a`.
+// In-memory `security`. Lookups go by service only, like the real ones that
+// pass `-s` without `-a`. Several items can share one service name (different
+// account names); find and delete act on the first, as `security` does.
 function createFakeKeychain(now = Date.now) {
-  const items = new Map();
+  const store = new Map();
+  const items = {
+    has: service => (store.get(service) || []).length > 0,
+    delete: service => store.delete(service),
+    count: service => (store.get(service) || []).length,
+  };
   const calls = [];
   const missing = () => Object.assign(new Error('Keychain command failed'), {
     code: 44,
@@ -66,7 +72,7 @@ function createFakeKeychain(now = Date.now) {
     const service = args[args.indexOf('-s') + 1];
     if (command === 'find-generic-password') {
       if (!items.has(service)) throw missing();
-      const item = items.get(service);
+      const item = store.get(service)[0];
       if (args.includes('-w')) return { stdout: `${item.secret}\n`, stderr: '' };
       return {
         stdout: `keychain: "/fake.keychain-db"\nattributes:\n    "acct"<blob>="${item.account}"\n`
@@ -78,13 +84,13 @@ function createFakeKeychain(now = Date.now) {
     }
     if (command === 'delete-generic-password') {
       if (!items.has(service)) throw missing();
-      items.delete(service);
+      store.get(service).shift();
       return { stdout: '', stderr: '' };
     }
     throw new Error(`unexpected security command ${command}`);
   };
   const add = (service, secret = 'sentinel-value', { cdat = now(), account = 'someone-else' } = {}) => {
-    items.set(service, { secret, cdat, account });
+    store.set(service, [...(store.get(service) || []), { secret, cdat, account }]);
   };
   return { items, calls, security, add };
 }
@@ -388,7 +394,7 @@ describe('relogin <id>: success', () => {
     assert.equal(options.stdio, 'inherit');
     const env = options.env;
     assert.ok(env.CLAUDE_CONFIG_DIR.startsWith(`${t.reloginDir}/`));
-    assert.match(env.CLAUDE_CONFIG_DIR, /\/relogin\/acct_a-[0-9a-f]{16}$/);
+    assert.match(env.CLAUDE_CONFIG_DIR, /\/relogin\/[0-9a-f]{16}-[0-9a-f]{16}$/);
     assert.equal(env.CLAUDE_SECURESTORAGE_CONFIG_DIR, env.CLAUDE_CONFIG_DIR);
     assert.equal(env.HOME, t.home, 'macOS keeps the real HOME');
     assert.equal(env.DISABLE_AUTOUPDATER, '1');
@@ -521,8 +527,21 @@ describe('relogin <id>: refusals write nothing', () => {
     const versioned = join(t.home, '.local', 'share', 'claude', 'versions', '2.1.340');
     await mkdir(join(t.home, '.local', 'share', 'claude', 'versions'), { recursive: true });
     await writeFile(versioned, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    t.deps.claudeVersion = async path => (path === versioned ? '2.1.340 (Claude Code)\n' : '2.1.341 (Claude Code)\n');
     assert.equal(await t.run(['acct_a']), 0, t.all());
     assert.equal(t.fake.spawned[0].command, versioned);
+  });
+
+  it('stops when the file in the versions folder reports another version', async () => {
+    const t = await setup({ verifiedVersions: [{ version: '2.1.340', prefillEmail: false }] });
+    const versioned = join(t.home, '.local', 'share', 'claude', 'versions', '2.1.340');
+    await mkdir(join(t.home, '.local', 'share', 'claude', 'versions'), { recursive: true });
+    await writeFile(versioned, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    t.deps.claudeVersion = async () => '2.1.999 (Claude Code)\n';
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.REFUSED);
+    assert.match(t.errors(), /the file for 2\.1\.340 reports version 2\.1\.999/);
+    assert.equal(t.fake.spawned.length, 0);
+    await assert.rejects(lstat(t.reloginDir), { code: 'ENOENT' });
   });
 
   for (const id of ['current', 'acct_key', 'missing']) {
@@ -787,7 +806,7 @@ describe('relogin <id>: child process', () => {
   it('runs a real child process and escalates to SIGKILL (fake claude script)', async () => {
     const t = await setup();
     // A fake `claude` that ignores SIGTERM. It is a temp-dir script, never the real claude.
-    await writeFile(t.claudePath, '#!/bin/sh\ntrap "" TERM\nwhile :; do sleep 1; done\n', { mode: 0o755 });
+    await writeFile(t.claudePath, '#!/bin/sh\ntrap "" TERM\nwhile :; do /bin/sleep 1; done\n', { mode: 0o755 });
     const { spawn } = await import('node:child_process');
     t.deps.spawn = (command, args, options) => spawn(command, args, { ...options, stdio: 'ignore' });
     t.deps.killGraceMs = 200;
@@ -919,7 +938,7 @@ describe('relogin: left-overs of killed runs', () => {
   async function plantStale(t, { cdatOffsetMs, pidAlive = false }) {
     await mkdir(t.reloginDir, { recursive: true, mode: 0o700 });
     await chmod(join(t.root, 'data', 'claude-rotator'), 0o700);
-    const dir = join(t.reloginDir, 'acct_a-0123456789abcdef');
+    const dir = join(t.reloginDir, '00112233aabbccdd-0123456789abcdef');
     await mkdir(dir, { mode: 0o700 });
     const real = await realpath(dir);
     const service = claudeKeychainServiceName(real);
@@ -955,6 +974,275 @@ describe('relogin: left-overs of killed runs', () => {
     // The current run's own pid must look alive to its lock check, so only the planted pid is "alive" here.
     assert.equal(await t.run(['acct_a']), 0, t.all());
     assert.ok(t.keychain.items.has(service));
+  });
+});
+
+describe('relogin: first review round', () => {
+  const lockPath = t => join(t.reloginDir, '.run.lock');
+  const blockingBehavior = holder => async ({ service, keychain, child }) => {
+    await new Promise(done => { holder.release = done; });
+    keychain.add(service, newCredentialJson());
+    child.emit('exit', 0, null);
+  };
+
+  it('F1: re-reads the creation time before every delete and keeps a same-name item made outside the window', async () => {
+    const t = await setup({
+      behavior: async ({ service, keychain, child }) => {
+        keychain.add(service, newCredentialJson());
+        // Another item under the same name, made before this run started.
+        keychain.add(service, 'not-ours', { cdat: Date.now() - 60 * 60_000 });
+        child.emit('exit', 0, null);
+      },
+    });
+    assert.equal(await t.run(['acct_a']), 0, t.all());
+    const service = claudeKeychainServiceName(t.fake.spawned[0].options.env.CLAUDE_CONFIG_DIR);
+    assert.equal(t.keychain.items.count(service), 1, 'only the item made by this run was deleted');
+    const deletes = t.keychain.calls.filter(call => call[0] === 'delete-generic-password');
+    assert.equal(deletes.length, 1);
+    // Every delete is preceded by an attribute read of the same service.
+    const index = t.keychain.calls.indexOf(deletes[0]);
+    assert.deepEqual(t.keychain.calls[index - 1], ['find-generic-password', '-s', service]);
+    assert.match(t.errors(), /could not be confirmed removed/);
+    const dirs = await runDirs(t);
+    assert.equal(dirs.length, 1, 'the folder is kept for the next cleanup');
+    assert.deepEqual(await readdir(join(t.reloginDir, dirs[0])), ['.relogin-owner']);
+  });
+
+  for (const [label, behavior, extra] of [
+    ['a cancelled sign-in', ({ child }) => { child.onKill = signal => setImmediate(() => child.emit('exit', null, signal)); }, 'signal'],
+    ['a timed-out sign-in', ({ child }) => { child.onKill = signal => { if (signal === 'SIGTERM') setImmediate(() => child.emit('exit', null, 'SIGTERM')); }; }, 'timeout'],
+    ['a sign-in that exits with an error', ({ child }) => child.emit('exit', 1, null), null],
+  ]) {
+    it(`F2: returns 12 when the everyday login changed during ${label}`, async () => {
+      let t;
+      t = await setup({
+        behavior: async args => {
+          await writeFile(join(t.home, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'someone-new' } }));
+          behavior(args);
+          if (extra === 'signal') t.signals.emit('SIGINT');
+        },
+      });
+      const argv = extra === 'timeout' ? ['acct_a', '--timeout', '1'] : ['acct_a'];
+      assert.equal(await t.run(argv), RELOGIN_EXIT.NORMAL_LOGIN_CHANGED, t.all());
+      assert.match(t.output(), /saved: no/);
+      assert.deepEqual(await t.store.get('acct_a'), OLD_SECRET);
+      await assert.rejects(lstat(lockPath(t)), { code: 'ENOENT' });
+    });
+  }
+
+  it('F2: returns 12 with "saved: unknown" when the save fails part-way after the everyday login changed', async () => {
+    const t = await setup();
+    const original = t.store.replaceLinkedCredentialAndRun.bind(t.store);
+    t.store.replaceLinkedCredentialAndRun = (id, secret, afterWrite) => original(id, secret, async () => {
+      await writeFile(join(t.home, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'someone-new' } }));
+      await writeFile(t.configPath, '{"accounts":[]}');
+      await afterWrite();
+    });
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.NORMAL_LOGIN_CHANGED, t.all());
+    assert.match(t.output(), /saved: unknown/);
+    assert.match(t.errors(), /relogin acct_a --force/, 'the write failure is still reported');
+  });
+
+  it('F2: returns 12 with "saved: yes" when the change shows up only at the end', async () => {
+    const t = await setup({
+      routes: {
+        'POST /internal/refresh-usage': async () => {
+          await writeFile(join(t.home, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'someone-new' } }));
+          return { status: 200, body: { accounts: [{ account: 'acct_a', ok: true }] } };
+        },
+      },
+    });
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.NORMAL_LOGIN_CHANGED, t.all());
+    assert.match(t.output(), /saved: yes/);
+  });
+
+  it('F3: a signal at the confirmation releases the lock and stops with 4', async () => {
+    const t = await setup({
+      reasons: { acct_a: { type: 'authentication_error' } },
+      interactive: true,
+      confirm: async (question, { signal }) => {
+        t.signals.emit('SIGINT');
+        await new Promise(done => { if (signal.aborted) done(); else signal.addEventListener('abort', done); });
+        return false;
+      },
+    });
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.ABORTED);
+    await assert.rejects(lstat(lockPath(t)), { code: 'ENOENT' });
+    assert.equal(t.signals.listenerCount('SIGINT'), 0);
+    assert.equal(t.fake.spawned.length, 0);
+  });
+
+  it('F3: a signal after the sign-in stops before saving, cleans up and releases the lock', async () => {
+    const t = await setup({
+      fetchProfile: async () => {
+        t.signals.emit('SIGTERM');
+        return { accountUuid: TARGET_UUID, email: 'alpha@example.com' };
+      },
+    });
+    const before = await t.configBytes();
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.ABORTED);
+    await assertNothingWritten(t, before);
+    await assert.rejects(lstat(lockPath(t)), { code: 'ENOENT' });
+    assert.deepEqual(await runDirs(t), []);
+    assertSentinelsKept(t);
+    for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) assert.equal(t.signals.listenerCount(name), 0);
+  });
+
+  it('F3: a signal during the save lets the save finish, skips the reload and returns 11', async () => {
+    const t = await setup();
+    const original = t.store.replaceLinkedCredentialAndRun.bind(t.store);
+    t.store.replaceLinkedCredentialAndRun = (id, secret, afterWrite) => {
+      t.signals.emit('SIGHUP');
+      return original(id, secret, afterWrite);
+    };
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.SAVED_NOT_RELOADED, t.all());
+    assert.equal((await t.store.get('acct_a')).refreshToken, NEW_REFRESH);
+    assert.notEqual((await t.readConfig()).accounts.find(a => a.id === 'acct_a').credentialRevision, 'rev-a');
+    assert.ok(!t.server.calls.includes('POST /internal/reload'));
+    await assert.rejects(lstat(lockPath(t)), { code: 'ENOENT' });
+  });
+
+  it('F4: two runs reclaiming the same stale lock: only one gets it', async () => {
+    const holder = {};
+    const t = await setup({ behavior: blockingBehavior(holder) });
+    await mkdir(t.reloginDir, { recursive: true, mode: 0o700 });
+    await chmod(join(t.root, 'data', 'claude-rotator'), 0o700);
+    await writeFile(lockPath(t), JSON.stringify({ pid: 999_999, startedAt: Date.now() - 3 * 60 * 60_000, timeoutMs: 600_000, nonce: 'old' }));
+    t.deps.processAlive = pid => pid !== 999_999;
+    const results = await Promise.all([
+      t.run(['acct_a']).then(code => ({ code })),
+      (async () => {
+        const code = await t.run(['acct_a']);
+        // Let the other one finish once this one has been answered.
+        for (let i = 0; i < 400 && !holder.release; i += 1) await new Promise(done => setTimeout(done, 5));
+        holder.release?.();
+        return { code };
+      })(),
+    ]);
+    const codes = results.map(result => result.code).sort();
+    assert.deepEqual(codes, [RELOGIN_EXIT.RECOVERED, RELOGIN_EXIT.REFUSED], t.all());
+    assert.equal(t.fake.spawned.length, 1, 'only one browser sign-in');
+    await assert.rejects(lstat(lockPath(t)), { code: 'ENOENT' });
+  });
+
+  it('F4: release leaves a lock that is not ours', async () => {
+    const t = await setup({
+      behavior: async ({ service, keychain, child }) => {
+        await writeFile(lockPath(t), '{"pid":1,"startedAt":1,"nonce":"someone-else"}');
+        keychain.add(service, newCredentialJson());
+        child.emit('exit', 0, null);
+      },
+    });
+    assert.equal(await t.run(['acct_a']), 0, t.all());
+    assert.equal(await readFile(lockPath(t), 'utf8'), '{"pid":1,"startedAt":1,"nonce":"someone-else"}');
+  });
+
+  it('F4: a lock with unreadable content is judged by its age', async () => {
+    const t = await setup();
+    await mkdir(t.reloginDir, { recursive: true, mode: 0o700 });
+    await chmod(join(t.root, 'data', 'claude-rotator'), 0o700);
+    await writeFile(lockPath(t), 'not json');
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.REFUSED, 'a fresh broken lock still blocks');
+    const { utimes } = await import('node:fs/promises');
+    const old = new Date(Date.now() - 3 * 60 * 60_000);
+    await utimes(lockPath(t), old, old);
+    assert.equal(await t.run(['acct_a']), 0, t.all());
+  });
+
+  for (const [label, change] of [
+    ['the server port', config => { config.proxy = { port: 2 }; }],
+    ['the target row', config => { config.accounts.find(a => a.id === 'acct_a').accountUuid = 'uuid-changed'; }],
+  ]) {
+    it(`F5: stops before the browser when ${label} changed between the checks and the lock`, async () => {
+      const t = await setup({
+        routes: {
+          'GET /internal/health': async server => {
+            const config = JSON.parse(await readFile(t.configPath, 'utf8'));
+            change(config);
+            await writeFile(t.configPath, JSON.stringify(config));
+            return { status: 200, body: server.health };
+          },
+        },
+      });
+      assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.REFUSED);
+      assert.match(t.errors(), /changed while relogin was checking it/);
+      assert.equal(t.fake.spawned.length, 0);
+      assert.ok(!t.server.calls.includes('POST /internal/reload'));
+      await assert.rejects(lstat(lockPath(t)), { code: 'ENOENT' });
+    });
+  }
+
+  it('F7: signs in an account whose id is an email address', async () => {
+    const config = {
+      proxy: { port: 1 },
+      accounts: [{ id: 'alpha@example.com', name: 'alpha@example.com', type: 'oauth', accountUuid: TARGET_UUID, credentialRevision: 'rev-a' }],
+    };
+    const t = await setup({ config, reasons: { 'alpha@example.com': CERTAIN }, store: new MemorySecretStore() });
+    await t.store.set('alpha@example.com', OLD_SECRET);
+    t.deps.request = async (method, path) => {
+      t.server.calls.push(`${method} ${path}`);
+      if (path === '/internal/health') return { status: 200, body: t.server.health };
+      if (path === '/internal/status') return { status: 200, body: { accounts: [{ id: 'alpha@example.com', unavailableReason: t.server.calls.includes('POST /internal/reload') ? null : CERTAIN }] } };
+      if (path === '/internal/reload') return { status: 200, body: { ok: true } };
+      return { status: 200, body: { accounts: [{ account: 'alpha@example.com', ok: true }] } };
+    };
+    assert.equal(await t.run(['alpha@example.com']), 0, t.all());
+    assert.equal((await t.store.get('alpha@example.com')).refreshToken, NEW_REFRESH);
+    const dir = t.fake.spawned[0].options.env.CLAUDE_CONFIG_DIR;
+    assert.ok(!dir.includes('@'), 'the folder name does not carry the id');
+    assert.match(dir, /\/[0-9a-f]{16}-[0-9a-f]{16}$/);
+    assert.deepEqual(await runDirs(t), []);
+  });
+
+  it('F8: each status request gets only what is left of the wait', async () => {
+    let clock = 1_000_000;
+    const timeouts = [];
+    const t = await setup({ clearOnReload: false });
+    t.deps.now = () => clock;
+    t.deps.statusWaitMs = 60_000;
+    t.deps.statusPollMs = 2_000;
+    t.deps.sleep = async ms => { clock += ms; };
+    const inner = t.deps.request;
+    t.deps.request = async (method, path, options) => {
+      if (path === '/internal/status' && t.server.calls.includes('POST /internal/refresh-usage')) {
+        timeouts.push(options.timeoutMs);
+        clock += 25_000;
+      }
+      return inner(method, path, options);
+    };
+    // Keychain items are dated by the fake clock too.
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.SAVED_UNVERIFIED, t.all());
+    assert.ok(timeouts.length >= 2);
+    assert.equal(timeouts[0], 60_000);
+    assert.ok(timeouts.every(ms => ms <= 60_000 && ms > 0));
+    assert.ok(timeouts[timeouts.length - 1] < 60_000);
+  });
+
+  it('F9: a side that could not be read is "not comparable", not a change', async () => {
+    const t = await setup({
+      behavior: async ({ service, keychain, child }) => {
+        await writeFile(join(t.home, '.claude.json'), '{ half written');
+        keychain.add(service, newCredentialJson());
+        child.emit('exit', 0, null);
+      },
+    });
+    t.deps.authStatus = async () => { throw new Error('not available'); };
+    assert.equal(await t.run(['acct_a']), 0, t.all());
+    assert.match(t.output(), /could not be compared before and after/);
+  });
+
+  it('F10: prints the reference line about times, size and mdat without values', async () => {
+    const t = await setup({
+      behavior: async ({ service, keychain, child }) => {
+        const body = JSON.parse(await readFile(join(t.home, '.claude.json'), 'utf8'));
+        await writeFile(join(t.home, '.claude.json'), JSON.stringify({ ...body, numStartups: 12345 }));
+        keychain.add(service, newCredentialJson());
+        child.emit('exit', 0, null);
+      },
+    });
+    assert.equal(await t.run(['acct_a']), 0, t.all());
+    assert.match(t.output(), /note \(reference only, not a warning\): ~\/\.claude\.json modified: (yes|no), size changed: yes; default credential item modified: no/);
+    assert.ok(!t.output().includes('12345'));
   });
 });
 

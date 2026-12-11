@@ -100,8 +100,11 @@ const OWNER_FILE = '.relogin-owner';
 const LOCK_FILE = '.run.lock';
 const TEMP_SERVICE_RE = /^Claude Code-credentials-[0-9a-f]{8}$/;
 const EMAIL_RE = /^[^\s@-][^\s@]*@[^\s@]+\.[^\s@]+$/;
-const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const RUN_DIR_RE = /^(.+)-([0-9a-f]{16})$/;
+// Run folders are named `<first 16 hex of sha256(id)>-<16 random hex>`, so any
+// registered id (an email address, for example) can be signed in again.
+const RUN_DIR_RE = /^[0-9a-f]{16}-[0-9a-f]{16}$/;
+const RECLAIM_DIR = '.run.lock.reclaim';
+const RECLAIM_STALE_MS = 60_000;
 const BACKUP_RE = /^config\.json\.relogin-\d{8}-\d{6}(?:-\d+)?\.bak$/;
 const NORMAL_LOGIN_IDENTITY_KEYS = Object.freeze(['accountUuid', 'organizationUuid', 'emailAddress']);
 const CHILD_ENV_INHERITED = Object.freeze(['PATH', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SHELL', 'TERM']);
@@ -358,7 +361,6 @@ function targetRow(config, id) {
     throw new ReloginStop(`${id} reads the live Claude Code login and cannot be signed in again with relogin`);
   }
   if (row.type !== 'oauth') throw new ReloginStop(`${id} is not an OAuth account`);
-  if (!SAFE_ID_RE.test(id)) throw new ReloginStop(`${id} contains characters relogin cannot use in a folder name`);
   return row;
 }
 
@@ -380,13 +382,17 @@ async function resolveClaude(ctx) {
   for (const entry of ctx.verifiedVersions) {
     if (!/^\d+\.\d+\.\d+$/.test(entry?.version || '')) continue;
     const candidate = join(ctx.home, '.local', 'share', 'claude', 'versions', entry.version);
+    let pinned;
     try {
       await access(candidate, fsConstants.X_OK);
-      const pinned = await realpath(candidate);
-      return { path: pinned, version: entry.version, entry };
+      pinned = await realpath(candidate);
     } catch {
-      // Not installed at that version; try the next one, then PATH.
+      continue; // Not installed at that version; try the next one, then PATH.
     }
+    // The file must also report the version its folder name says.
+    const reported = await reportedVersion(ctx, pinned);
+    if (reported === entry.version) return { path: pinned, version: reported, entry };
+    return { path: pinned, version: reported, entry: null, mismatch: entry.version };
   }
   let found = null;
   for (const directory of String(ctx.env.PATH || '').split(delimiter)) {
@@ -401,20 +407,25 @@ async function resolveClaude(ctx) {
     }
   }
   if (!found) return { path: null, version: null, entry: null };
-  let version = null;
-  try {
-    const output = await ctx.claudeVersion(found);
-    version = String(output || '').match(/(\d+\.\d+\.\d+)/)?.[1] || null;
-  } catch {
-    version = null;
-  }
+  const version = await reportedVersion(ctx, found);
   return { path: found, version, entry: version ? versionEntry(ctx, version) : null };
+}
+
+async function reportedVersion(ctx, path) {
+  try {
+    const output = await ctx.claudeVersion(path);
+    return String(output || '').match(/(\d+\.\d+\.\d+)/)?.[1] || null;
+  } catch {
+    return null;
+  }
 }
 
 function assertVerifiedClaude(ctx, claude) {
   if (claude.path && claude.entry) return;
   const listed = ctx.verifiedVersions.map(entry => entry.version).join(', ') || '(none yet)';
-  const found = claude.path ? `found version ${claude.version || 'unknown'}` : 'no claude executable was found on PATH';
+  const found = claude.mismatch
+    ? `the file for ${claude.mismatch} reports version ${claude.version || 'unknown'}`
+    : claude.path ? `found version ${claude.version || 'unknown'}` : 'no claude executable was found on PATH';
   throw new ReloginStop(
     `Claude Code is not a version verified for relogin (${found}). Verified versions: ${listed}. `
     + 'Install a verified version, or ask the claude-rotator maintainers to verify this one.',
@@ -506,13 +517,31 @@ async function everydayLoginSnapshot(ctx, claude) {
   return { ...login, credentialPresent: credential.present, credentialMdat: credential.mdat, authStatus: status };
 }
 
-function everydayLoginChanged(before, after) {
-  if (before.credentialPresent === true && after.credentialPresent === false) return true;
-  if (before.readable || after.readable) return !isDeepStrictEqual(before.identity, after.identity);
-  if (before.authStatus != null || after.authStatus != null) {
-    return !isDeepStrictEqual(before.authStatus, after.authStatus);
+/**
+ * A change is reported only from values read on both sides: the identity
+ * fields differ, or the default credential item was there before and is gone.
+ * A side that could not be read makes the identity "not comparable".
+ */
+export function compareEverydayLogin(before, after) {
+  if (before.credentialPresent === true && after.credentialPresent === false) {
+    return { changed: true, comparable: true };
   }
-  return false;
+  if (before.readable && after.readable) {
+    return { changed: !isDeepStrictEqual(before.identity, after.identity), comparable: true };
+  }
+  if (!before.readable && !after.readable && before.authStatus != null && after.authStatus != null) {
+    return { changed: !isDeepStrictEqual(before.authStatus, after.authStatus), comparable: true };
+  }
+  return { changed: false, comparable: false };
+}
+
+/** For reference only: whether file times, sizes and the item's mdat moved (no values). */
+function everydayReferenceLine(before, after) {
+  const moved = (a, b) => (a == null || b == null ? 'unknown' : a === b ? 'no' : 'yes');
+  return 'note (reference only, not a warning): '
+    + `~/.claude.json modified: ${moved(before.mtimeMs, after.mtimeMs)}, `
+    + `size changed: ${moved(before.size, after.size)}; `
+    + `default credential item modified: ${moved(before.credentialMdat, after.credentialMdat)}`;
 }
 
 function normalizeAuthStatus(output) {
@@ -570,9 +599,9 @@ async function readServerMode(ctx, config) {
   }
 }
 
-async function readStatusReasons(ctx, config) {
+async function readStatusReasons(ctx, config, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   try {
-    const response = await serverRequest(ctx, config, 'GET', '/internal/status');
+    const response = await serverRequest(ctx, config, 'GET', '/internal/status', { timeoutMs });
     if (response.status !== 200 || !Array.isArray(response.body?.accounts)) return null;
     const reasons = new Map();
     for (const account of response.body.accounts) {
@@ -624,22 +653,23 @@ function assertTemporaryService(service) {
  */
 async function removeTemporaryKeychainItem(ctx, service, { notBefore, notAfter = Infinity }) {
   assertTemporaryService(service);
-  let found = await keychainFind(ctx, service);
-  if (!found.found) return true;
-  const created = keychainDate(found.stdout, 'cdat');
   const lowerBound = Math.floor(notBefore / 1000) * 1000;
-  if (created == null || !Number.isFinite(notBefore) || created < lowerBound || created >= notAfter) {
-    return false;
-  }
   for (let attempt = 0; attempt < KEYCHAIN_DELETE_ATTEMPTS; attempt += 1) {
+    // The attributes are read again before every delete: an item with the same
+    // name that was not made inside the window is never deleted.
+    const found = await keychainFind(ctx, service);
+    if (!found.found) return true;
+    const created = keychainDate(found.stdout, 'cdat');
+    if (created == null || !Number.isFinite(notBefore) || created < lowerBound || created >= notAfter) {
+      return false;
+    }
     try {
       await ctx.security(['delete-generic-password', '-s', service]);
     } catch (caught) {
-      if (isMissingKeychainItem(caught)) break;
+      if (!isMissingKeychainItem(caught)) return false;
     }
   }
-  found = await keychainFind(ctx, service);
-  return !found.found;
+  return !(await keychainFind(ctx, service)).found;
 }
 
 // ---------------------------------------------------------------------------
@@ -664,32 +694,90 @@ async function preparePrivateDirectory(ctx, path) {
   }
 }
 
+const LOCK_BUSY = 'another relogin is already running';
+
+/**
+ * Takes the single-run lock. Returns a release function that removes the lock
+ * only while it is still the one this run wrote (same pid, start time and nonce).
+ */
 async function acquireRunLock(ctx, timeoutMs) {
   const path = join(reloginRoot(ctx), LOCK_FILE);
-  const body = `${JSON.stringify({ pid: ctx.pid, startedAt: ctx.now(), timeoutMs })}\n`;
+  const nonce = randomBytes(16).toString('hex');
+  const body = `${JSON.stringify({ pid: ctx.pid, startedAt: ctx.now(), timeoutMs, nonce })}\n`;
+  const release = async () => {
+    try {
+      if ((await readFile(path, 'utf8')) === body) await unlink(path);
+    } catch {
+      // Gone already, or not ours: leave it.
+    }
+  };
+  if (await tryCreateLock(path, body)) return release;
+  // Reclaiming a stale lock is serialized through a directory that only one
+  // process can create; inside it the lock is judged again before it is removed,
+  // and only one `wx` create can then succeed.
+  const reclaim = join(reloginRoot(ctx), RECLAIM_DIR);
+  if (!(await enterReclaim(ctx, reclaim))) throw new ReloginStop(LOCK_BUSY);
+  try {
+    if (!(await lockIsStale(ctx, path, timeoutMs))) throw new ReloginStop(LOCK_BUSY);
+    await unlink(path).catch(() => {});
+    if (await tryCreateLock(path, body)) return release;
+    throw new ReloginStop(LOCK_BUSY);
+  } finally {
+    await rm(reclaim, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function tryCreateLock(path, body) {
+  try {
+    await writeFile(path, body, { flag: 'wx', mode: 0o600 });
+    return true;
+  } catch (caught) {
+    if (caught?.code === 'EEXIST') return false;
+    throw caught;
+  }
+}
+
+async function enterReclaim(ctx, reclaim) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      await writeFile(path, body, { flag: 'wx', mode: 0o600 });
-      return async () => { await unlink(path).catch(() => {}); };
+      await mkdir(reclaim, { mode: 0o700 });
+      return true;
     } catch (caught) {
       if (caught?.code !== 'EEXIST') throw caught;
     }
-    let holder = null;
-    try { holder = JSON.parse(await readFile(path, 'utf8')); } catch { holder = null; }
-    const recordedTimeout = Number.isFinite(holder?.timeoutMs) ? holder.timeoutMs : timeoutMs;
-    const stale = holder
-      && Number.isInteger(holder.pid)
-      && !ctx.processAlive(holder.pid)
-      && Number.isFinite(holder.startedAt)
-      && ctx.now() - holder.startedAt > recordedTimeout + STALE_GRACE_MS;
-    if (!stale) throw new ReloginStop('another relogin is already running');
-    await unlink(path).catch(() => {});
+    // A reclaim left behind by a killed process is given up after a minute.
+    const metadata = await lstat(reclaim).catch(() => null);
+    if (!metadata || ctx.now() - metadata.mtimeMs < RECLAIM_STALE_MS) return false;
+    await rm(reclaim, { recursive: true, force: true }).catch(() => {});
   }
-  throw new ReloginStop('another relogin is already running');
+  return false;
+}
+
+async function lockIsStale(ctx, path, timeoutMs) {
+  let raw;
+  let metadata;
+  try {
+    raw = await readFile(path, 'utf8');
+    metadata = await lstat(path);
+  } catch (caught) {
+    return caught?.code === 'ENOENT';
+  }
+  let holder = null;
+  try { holder = JSON.parse(raw); } catch { holder = null; }
+  if (!holder || !Number.isInteger(holder.pid) || !Number.isFinite(holder.startedAt)) {
+    // Unreadable content: judged by the file's age against the time limit.
+    return ctx.now() - metadata.mtimeMs > timeoutMs + STALE_GRACE_MS;
+  }
+  const recordedTimeout = Number.isFinite(holder.timeoutMs) ? holder.timeoutMs : timeoutMs;
+  return !ctx.processAlive(holder.pid) && ctx.now() - holder.startedAt > recordedTimeout + STALE_GRACE_MS;
+}
+
+function runDirectoryTag(id) {
+  return sha256(Buffer.from(String(id), 'utf8')).slice(0, 16);
 }
 
 async function createRunDirectory(ctx, id) {
-  const path = join(reloginRoot(ctx), `${id}-${randomBytes(8).toString('hex')}`);
+  const path = join(reloginRoot(ctx), `${runDirectoryTag(id)}-${randomBytes(8).toString('hex')}`);
   await mkdir(path, { mode: 0o700 });
   const real = await realpath(path);
   return real;
@@ -841,7 +929,33 @@ async function prepareChildDirectories(runDir, platform) {
 }
 
 /** Runs the official sign-in. Resolves { code, signal, aborted, timedOut }. */
-function runLoginChild(ctx, { command, args, runDir, timeoutMs }) {
+/**
+ * Catches SIGINT, SIGTERM and SIGHUP from the moment the lock is taken until the
+ * cleanup and the lock release are done, so the parent never dies half-way.
+ * While a child runs, a signal is forwarded to it; otherwise the run notes it
+ * and stops at the next step boundary with the matching exit code.
+ */
+function createSignalGuard(ctx) {
+  const controller = new AbortController();
+  const guard = {
+    signal: null,
+    forward: null,
+    abortSignal: controller.signal,
+    interrupted: () => guard.signal != null,
+  };
+  const handlers = ['SIGINT', 'SIGTERM', 'SIGHUP'].map(name => [name, () => {
+    guard.signal ||= name;
+    if (guard.forward) guard.forward(name);
+    controller.abort();
+  }]);
+  for (const [name, handler] of handlers) ctx.signals.on(name, handler);
+  guard.dispose = () => {
+    for (const [name, handler] of handlers) ctx.signals.off(name, handler);
+  };
+  return guard;
+}
+
+function runLoginChild(ctx, { command, args, runDir, timeoutMs, guard }) {
   return new Promise((resolveChild, rejectChild) => {
     let child;
     try {
@@ -861,13 +975,11 @@ function runLoginChild(ctx, { command, args, runDir, timeoutMs }) {
       if (killTimer) return;
       killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* already gone */ } }, ctx.killGraceMs);
     };
-    const forward = signal => () => {
+    guard.forward = signal => {
       aborted = true;
       try { child.kill(signal); } catch { /* already gone */ }
       escalate();
     };
-    const handlers = ['SIGINT', 'SIGTERM', 'SIGHUP'].map(signal => [signal, forward(signal)]);
-    for (const [signal, handler] of handlers) ctx.signals.on(signal, handler);
     const timer = setTimeout(() => {
       timedOut = true;
       try { child.kill('SIGTERM'); } catch { /* already gone */ }
@@ -876,7 +988,7 @@ function runLoginChild(ctx, { command, args, runDir, timeoutMs }) {
     const finish = (error, result) => {
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      for (const [signal, handler] of handlers) ctx.signals.off(signal, handler);
+      guard.forward = null;
       if (error) rejectChild(error);
       else resolveChild(result);
     };
@@ -1037,7 +1149,7 @@ function partialWrite(what, id) {
 // Reload and recovery check
 // ---------------------------------------------------------------------------
 
-async function reloadAndVerify(ctx, config, id) {
+async function reloadAndVerify(ctx, config, id, { interrupted = () => false } = {}) {
   let response;
   try {
     response = await serverRequest(ctx, config, 'POST', '/internal/reload');
@@ -1069,6 +1181,12 @@ async function reloadAndVerify(ctx, config, id) {
     };
   }
 
+  if (interrupted()) {
+    return {
+      code: RELOGIN_EXIT.SAVED_UNVERIFIED,
+      message: 'Saved and reloaded; interrupted before the account was confirmed as working.',
+    };
+  }
   let usageOk = false;
   try {
     const refreshed = await serverRequest(ctx, config, 'POST', '/internal/refresh-usage');
@@ -1085,15 +1203,18 @@ async function reloadAndVerify(ctx, config, id) {
   }
   let cleared = false;
   if (usageOk) {
+    // At most statusWaitMs in all: each status request only gets what is left.
     const deadline = ctx.now() + ctx.statusWaitMs;
     for (;;) {
-      const reasons = await readStatusReasons(ctx, config);
+      const remaining = deadline - ctx.now();
+      if (remaining <= 0 || interrupted()) break;
+      const reasons = await readStatusReasons(ctx, config, { timeoutMs: remaining });
       if (reasons?.has(id) && reasons.get(id) == null) {
         cleared = true;
         break;
       }
-      if (ctx.now() >= deadline) break;
-      await ctx.sleep(ctx.statusPollMs);
+      if (ctx.now() >= deadline || interrupted()) break;
+      await ctx.sleep(Math.min(ctx.statusPollMs, Math.max(0, deadline - ctx.now())));
     }
   }
   if (usageOk && cleared) return { code: RELOGIN_EXIT.RECOVERED, message: `Recovered: ${id}` };
@@ -1175,153 +1296,243 @@ async function runForAccount(ctx, options, { listPrompt = null } = {}) {
   });
   if (mode.action === 'refuse') throw new ReloginStop(mode.message);
 
-  // Steps 1-3: private parent, single-run lock, snapshot under the lock.
+  // Steps 1-3: private parent, single-run lock, snapshot under the lock. From
+  // here until the lock is released, signals are caught (see createSignalGuard).
   await mkdir(ctx.dataDir, { recursive: true, mode: 0o700 });
   await preparePrivateDirectory(ctx, reloginRoot(ctx));
-  const release = await acquireRunLock(ctx, options.timeoutMs);
-  let run = null;
-  let cleanupProblems = [];
+  const guard = createSignalGuard(ctx);
+  let release = null;
+  const progress = { childExited: false, everydayChanged: false, saved: 'no', run: null, cleanupProblems: [] };
+  let outcome;
   try {
-    const locked = await readConfigSnapshot(ctx);
-    const row = targetRow(locked.config, id);
-    const s0 = rowSnapshot(row);
-    const h0 = locked.hash;
-
-    // Step 5: state tier and the one confirmation before the browser.
-    const reasons = await readStatusReasons(ctx, locked.config);
-    const tier = reasons && reasons.has(id) ? reloginTier(reasons.get(id)) : RELOGIN_TIERS.UNKNOWN;
-    const lines = [];
-    if (tier === RELOGIN_TIERS.PROBABLE) lines.push(`${id} may not be signed out.`);
-    if (tier === RELOGIN_TIERS.TEMPORARY || tier === RELOGIN_TIERS.NORMAL || tier === RELOGIN_TIERS.UNKNOWN) {
-      if (!options.force) {
-        throw new ReloginStop(
-          `${id} is not known to need a new login (state: ${tier}). Use --force to sign in again anyway.`,
-        );
+    release = await acquireRunLock(ctx, options.timeoutMs);
+    outcome = await lockedRelogin(ctx, options, {
+      id, listPrompt, initial, initialRow, claude, mode, guard, progress, everydayBefore,
+    });
+  } catch (caught) {
+    outcome = caught instanceof ReloginStop
+      ? { code: caught.exitCode, message: caught.message }
+      : { code: RELOGIN_EXIT.REFUSED, message: `stopped (${errorKind(caught)})` };
+  }
+  try {
+    // The everyday login is compared on every way out once the child has ended:
+    // a change outranks every other result.
+    if (progress.childExited) {
+      const after = await everydayLoginSnapshot(ctx, claude).catch(() => null);
+      const comparison = after
+        ? compareEverydayLogin(everydayBefore, after)
+        : { changed: false, comparable: false };
+      if (after) ctx.write(`${everydayReferenceLine(everydayBefore, after)}\n`);
+      if (!comparison.comparable) {
+        ctx.write('note: the everyday login could not be compared before and after (it could not be read).\n');
       }
-      lines.push(
-        `${id} is in state "${tier}". Signing in again replaces its credential: sessions tied to ${id} `
-        + 'are moved to other accounts, and the server reload can also release other old session ties.',
+      if (comparison.changed || progress.everydayChanged) {
+        ctx.error(`relogin: ${outcome.message}\n`);
+        ctx.error('relogin: the everyday Claude Code login may have changed. Nothing was changed back automatically.\n');
+        ctx.write(`saved: ${progress.saved}\n`);
+        outcome = { code: RELOGIN_EXIT.NORMAL_LOGIN_CHANGED, message: null };
+      }
+    }
+    if (outcome.message != null) {
+      if (outcome.code === RELOGIN_EXIT.RECOVERED) ctx.write(`${outcome.message}\n`);
+      else ctx.error(`relogin: ${outcome.message}\n`);
+    }
+  } finally {
+    const problems = [
+      ...progress.cleanupProblems,
+      ...(await cleanupRun(ctx, progress.run).catch(() => ['cleanup failed'])),
+    ];
+    for (const problem of problems) ctx.error(`relogin: cleanup: ${problem}\n`);
+    if (release) await release();
+    guard.dispose();
+  }
+  return outcome.code;
+}
+
+const INTERRUPTED = 'interrupted; nothing was saved';
+
+/** Everything that happens while the lock is held. Returns { code, message }. */
+async function lockedRelogin(ctx, options, {
+  id, listPrompt, initial, initialRow, claude, mode, guard, progress, everydayBefore,
+}) {
+  const stopIfInterrupted = () => {
+    if (guard.interrupted()) throw new ReloginStop(INTERRUPTED, RELOGIN_EXIT.ABORTED);
+  };
+  const locked = await readConfigSnapshot(ctx);
+  const row = targetRow(locked.config, id);
+  // The mode was judged against the server and row read before the lock. If
+  // either changed since, that judgement does not hold for this config.
+  if (
+    serverEndpoint(locked.config) !== serverEndpoint(initial.config)
+    || !sameTargetIdentity(row, initialRow)
+  ) {
+    throw new ReloginStop('config.json changed while relogin was checking it. Run relogin again.');
+  }
+  const s0 = rowSnapshot(row);
+  const h0 = locked.hash;
+
+  // Step 5: state tier and the one confirmation before the browser.
+  const reasons = await readStatusReasons(ctx, locked.config);
+  const tier = reasons && reasons.has(id) ? reloginTier(reasons.get(id)) : RELOGIN_TIERS.UNKNOWN;
+  const lines = [];
+  if (tier === RELOGIN_TIERS.PROBABLE) lines.push(`${id} may not be signed out.`);
+  if (tier === RELOGIN_TIERS.TEMPORARY || tier === RELOGIN_TIERS.NORMAL || tier === RELOGIN_TIERS.UNKNOWN) {
+    if (!options.force) {
+      throw new ReloginStop(
+        `${id} is not known to need a new login (state: ${tier}). Use --force to sign in again anyway.`,
       );
     }
-    if (mode.action === 'confirm') lines.push(...mode.warnings);
-    if (listPrompt || lines.length > 0) {
-      for (const line of lines) ctx.write(`${line}\n`);
-      if (!ctx.interactive) throw new ReloginStop('a confirmation is needed, but this is not a terminal');
-      const question = listPrompt || 'Continue?';
-      if (!(await ctx.confirm(`${question} [y/N] `))) {
-        throw new ReloginStop('cancelled', RELOGIN_EXIT.ABORTED);
-      }
-    }
-
-    // Step 7: left-overs of earlier killed runs.
-    cleanupProblems = await cleanupStaleRuns(ctx);
-
-    // Run folder and temporary Keychain item name.
-    const runDir = await createRunDirectory(ctx, id);
-    const service = claudeKeychainServiceName(runDir);
-    let nameProblem = null;
+    lines.push(
+      `${id} is in state "${tier}". Signing in again replaces its credential: sessions tied to ${id} `
+      + 'are moved to other accounts, and the server reload can also release other old session ties.',
+    );
+  }
+  if (mode.action === 'confirm') lines.push(...mode.warnings);
+  if (listPrompt || lines.length > 0) {
+    for (const line of lines) ctx.write(`${line}\n`);
+    if (!ctx.interactive) throw new ReloginStop('a confirmation is needed, but this is not a terminal');
+    const question = listPrompt || 'Continue?';
+    let agreed = false;
     try {
-      assertTemporaryService(service);
-      if (ctx.platform === 'darwin') {
-        const existing = await keychainFind(ctx, service).catch(() => null);
-        if (!existing) nameProblem = 'the Keychain could not be checked';
-        else if (existing.found) nameProblem = 'a Keychain item with the temporary name already exists';
-      }
+      agreed = await ctx.confirm(`${question} [y/N] `, { signal: guard.abortSignal });
     } catch {
-      nameProblem = 'the temporary Keychain item name is not a relogin name';
+      agreed = false;
     }
-    if (nameProblem) {
-      // The folder was just made and is empty; the Keychain item is not ours.
-      await rm(runDir, { recursive: true, force: true }).catch(() => {});
-      throw new ReloginStop(nameProblem);
-    }
-    run = { runDir, service, childStartedAt: null };
-    const startedAt = ctx.now();
-    await writeOwner(runDir, { pid: ctx.pid, startedAt, service, timeoutMs: options.timeoutMs });
-    await prepareChildDirectories(runDir, ctx.platform);
+    if (!agreed || guard.interrupted()) throw new ReloginStop('cancelled', RELOGIN_EXIT.ABORTED);
+  }
 
-    // The official sign-in.
-    const email = prefillEmail(row, claude);
-    const args = ['auth', 'login', '--claudeai', ...(email ? ['--email', email] : [])];
-    run.childStartedAt = ctx.now();
-    const child = await runLoginChild(ctx, { command: claude.path, args, runDir, timeoutMs: options.timeoutMs });
-    if (child.aborted || child.timedOut) {
-      throw new ReloginStop(child.timedOut ? 'timed out waiting for the sign-in' : 'cancelled', RELOGIN_EXIT.ABORTED);
-    }
-    if (child.code !== 0) throw new ReloginStop('claude auth login did not finish successfully');
+  // Step 7: left-overs of earlier killed runs.
+  progress.cleanupProblems = await cleanupStaleRuns(ctx);
+  stopIfInterrupted();
 
-    const everydayAfterChild = await everydayLoginSnapshot(ctx, claude);
-    if (everydayLoginChanged(everydayBefore, everydayAfterChild)) {
-      return reportEverydayChanged(ctx, false);
+  // Run folder and temporary Keychain item name.
+  const runDir = await createRunDirectory(ctx, id);
+  const service = claudeKeychainServiceName(runDir);
+  let nameProblem = null;
+  try {
+    assertTemporaryService(service);
+    if (ctx.platform === 'darwin') {
+      const existing = await keychainFind(ctx, service).catch(() => null);
+      if (!existing) nameProblem = 'the Keychain could not be checked';
+      else if (existing.found) nameProblem = 'a Keychain item with the temporary name already exists';
     }
+  } catch {
+    nameProblem = 'the temporary Keychain item name is not a relogin name';
+  }
+  if (nameProblem) {
+    // The folder was just made and is empty; the Keychain item is not ours.
+    await rm(runDir, { recursive: true, force: true }).catch(() => {});
+    throw new ReloginStop(nameProblem);
+  }
+  progress.run = { runDir, service, childStartedAt: null };
+  const startedAt = ctx.now();
+  await writeOwner(runDir, { pid: ctx.pid, startedAt, service, timeoutMs: options.timeoutMs });
+  await prepareChildDirectories(runDir, ctx.platform);
+  stopIfInterrupted();
 
-    // Import the new credential and check whose it is.
-    const secret = await importCredential(ctx, run);
-    if (!secret.refreshToken) throw new ReloginStop('the new login has no refresh token');
-    let profile;
-    try {
-      profile = await ctx.fetchProfile(secret.accessToken);
-    } catch (caught) {
-      const status = String(caught?.message || '').match(/\((\d{3})\)/)?.[1];
-      throw new ReloginStop(`the profile of the new login could not be read${status ? ` (HTTP ${status})` : ''}`);
-    }
-    if (!isNonEmptyString(profile?.accountUuid)) throw new ReloginStop('the profile of the new login has no account id');
-    if (isNonEmptyString(s0.accountUuid)) {
-      if (profile.accountUuid !== s0.accountUuid) {
-        throw new ReloginStop(`expected: ${id} / actual: a different account. Nothing was saved.`, RELOGIN_EXIT.IDENTITY_MISMATCH);
-      }
-    } else if (!options.verifyByEmail) {
-      throw new ReloginStop(`${id} has no recorded account id. Use --verify-by-email to match it by email instead.`);
-    } else if (
-      !isNonEmptyString(s0.name)
-      || !isNonEmptyString(profile.email)
-      || s0.name.toLowerCase() !== profile.email.toLowerCase()
-    ) {
+  // The official sign-in.
+  const email = prefillEmail(row, claude);
+  const args = ['auth', 'login', '--claudeai', ...(email ? ['--email', email] : [])];
+  progress.run.childStartedAt = ctx.now();
+  const child = await runLoginChild(ctx, {
+    command: claude.path, args, runDir, timeoutMs: options.timeoutMs, guard,
+  });
+  progress.childExited = true;
+  if (child.aborted || child.timedOut || guard.interrupted()) {
+    throw new ReloginStop(child.timedOut ? 'timed out waiting for the sign-in' : 'cancelled', RELOGIN_EXIT.ABORTED);
+  }
+  if (child.code !== 0) throw new ReloginStop('claude auth login did not finish successfully');
+  // Compared right after the child as well, so nothing is saved after a change.
+  const afterChild = await everydayLoginSnapshot(ctx, claude).catch(() => null);
+  if (afterChild && compareEverydayLogin(everydayBefore, afterChild).changed) {
+    progress.everydayChanged = true;
+    throw new ReloginStop('stopped before saving', RELOGIN_EXIT.NORMAL_LOGIN_CHANGED);
+  }
+
+  // Import the new credential and check whose it is.
+  const secret = await importCredential(ctx, progress.run);
+  if (!secret.refreshToken) throw new ReloginStop('the new login has no refresh token');
+  stopIfInterrupted();
+  let profile;
+  try {
+    profile = await ctx.fetchProfile(secret.accessToken);
+  } catch (caught) {
+    const status = String(caught?.message || '').match(/\((\d{3})\)/)?.[1];
+    throw new ReloginStop(`the profile of the new login could not be read${status ? ` (HTTP ${status})` : ''}`);
+  }
+  stopIfInterrupted();
+  if (!isNonEmptyString(profile?.accountUuid)) throw new ReloginStop('the profile of the new login has no account id');
+  if (isNonEmptyString(s0.accountUuid)) {
+    if (profile.accountUuid !== s0.accountUuid) {
       throw new ReloginStop(`expected: ${id} / actual: a different account. Nothing was saved.`, RELOGIN_EXIT.IDENTITY_MISMATCH);
     }
-    const duplicate = locked.config.accounts.find(account => (
-      account?.id !== id && isNonEmptyString(account?.accountUuid) && account.accountUuid === profile.accountUuid
-    ));
-    if (duplicate) throw new ReloginStop(`this Claude account is already registered as ${duplicate.id}`);
-    if (ctx.interactive) {
-      const organization = profile.organizationName
-        ? `${profile.organizationName}${profile.organizationType ? ` (${profile.organizationType})` : ''}`
-        : 'unknown';
-      ctx.write(`Saving to: ${id} / ${s0.name ?? ''} / organization: ${organization}\n`);
-    }
+  } else if (!options.verifyByEmail) {
+    throw new ReloginStop(`${id} has no recorded account id. Use --verify-by-email to match it by email instead.`);
+  } else if (
+    !isNonEmptyString(s0.name)
+    || !isNonEmptyString(profile.email)
+    || s0.name.toLowerCase() !== profile.email.toLowerCase()
+  ) {
+    throw new ReloginStop(`expected: ${id} / actual: a different account. Nothing was saved.`, RELOGIN_EXIT.IDENTITY_MISMATCH);
+  }
+  const duplicate = locked.config.accounts.find(account => (
+    account?.id !== id && isNonEmptyString(account?.accountUuid) && account.accountUuid === profile.accountUuid
+  ));
+  if (duplicate) throw new ReloginStop(`this Claude account is already registered as ${duplicate.id}`);
+  if (ctx.interactive) {
+    const organization = profile.organizationName
+      ? `${profile.organizationName}${profile.organizationType ? ` (${profile.organizationType})` : ''}`
+      : 'unknown';
+    ctx.write(`Saving to: ${id} / ${s0.name ?? ''} / organization: ${organization}\n`);
+  }
+  stopIfInterrupted();
 
-    // Save, reload and check recovery.
+  // Save (a signal now waits until the save has finished), reload and check recovery.
+  try {
     await saveCredential(ctx, { id, snapshot: s0, h0, secret, profileUuid: profile.accountUuid });
-    const outcome = await reloadAndVerify(ctx, locked.config, id);
-    const everydayAtEnd = await everydayLoginSnapshot(ctx, claude);
-    if (everydayLoginChanged(everydayBefore, everydayAtEnd)) {
-      ctx.error(`relogin: ${outcome.message}\n`);
-      return reportEverydayChanged(ctx, true);
-    }
-    if (outcome.code === RELOGIN_EXIT.RECOVERED) ctx.write(`${outcome.message}\n`);
-    else ctx.error(`relogin: ${outcome.message}\n`);
-    return outcome.code;
-  } finally {
-    const problems = [...cleanupProblems, ...(await cleanupRun(ctx, run).catch(() => ['cleanup failed']))];
-    for (const problem of problems) ctx.error(`relogin: cleanup: ${problem}\n`);
-    await release();
+  } catch (caught) {
+    if (caught instanceof ReloginStop && caught.exitCode === RELOGIN_EXIT.PARTIAL_WRITE) progress.saved = 'unknown';
+    throw caught;
+  }
+  progress.saved = 'yes';
+  if (guard.interrupted()) {
+    return {
+      code: RELOGIN_EXIT.SAVED_NOT_RELOADED,
+      message: 'Saved, but interrupted before the reload, so it is not in effect yet.',
+    };
+  }
+  return reloadAndVerify(ctx, locked.config, id, { interrupted: guard.interrupted });
+}
+
+function serverEndpoint(config) {
+  try {
+    return proxyBaseUrl(config);
+  } catch {
+    return null;
   }
 }
 
-function reportEverydayChanged(ctx, saved) {
-  ctx.error('relogin: the everyday Claude Code login may have changed. Nothing was changed back automatically.\n');
-  ctx.write(`saved: ${saved ? 'yes' : 'no'}\n`);
-  return RELOGIN_EXIT.NORMAL_LOGIN_CHANGED;
+function sameTargetIdentity(a, b) {
+  return ['id', 'accountUuid', 'type', 'credentialSource'].every(key => (a?.[key] ?? null) === (b?.[key] ?? null));
 }
 
 // ---------------------------------------------------------------------------
 // Defaults and small helpers
 // ---------------------------------------------------------------------------
 
-async function defaultConfirm(question) {
+async function defaultConfirm(question, { signal } = {}) {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    return /^y(es)?$/i.test((await rl.question(question)).trim());
+    return await new Promise(resolveAnswer => {
+      // Ctrl-C at the prompt, a closed input or a caught signal all mean "no".
+      rl.once('SIGINT', () => resolveAnswer(false));
+      rl.once('close', () => resolveAnswer(false));
+      signal?.addEventListener('abort', () => resolveAnswer(false), { once: true });
+      rl.question(question).then(
+        answer => resolveAnswer(/^y(es)?$/i.test(answer.trim())),
+        () => resolveAnswer(false),
+      );
+    });
   } finally {
     rl.close();
   }
