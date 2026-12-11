@@ -461,13 +461,16 @@ async function settingsLiveMode(ctx) {
 
 async function readEverydayLogin(ctx) {
   const path = join(ctx.home, '.claude.json');
-  const snapshot = { identity: null, accountUuid: null, readable: false, mtimeMs: null, size: null };
+  // readable: identity fields were found. parsed: the file was read and parsed
+  // as JSON, so "no identity fields" is a known fact rather than a read failure.
+  const snapshot = { identity: null, accountUuid: null, readable: false, parsed: false, mtimeMs: null, size: null };
   try {
     const raw = await readFile(path, 'utf8');
     const metadata = await stat(path);
     snapshot.mtimeMs = metadata.mtimeMs;
     snapshot.size = metadata.size;
     const account = JSON.parse(raw)?.oauthAccount;
+    snapshot.parsed = true;
     if (account && typeof account === 'object') {
       const identity = {};
       for (const key of NORMAL_LOGIN_IDENTITY_KEYS) {
@@ -519,8 +522,9 @@ async function everydayLoginSnapshot(ctx, claude) {
 
 /**
  * A change is reported only from values read on both sides: the identity
- * fields differ, or the default credential item was there before and is gone.
- * A side that could not be read makes the identity "not comparable".
+ * fields differ, the identity fields appeared or disappeared in a file that was
+ * parsed on both sides, or the default credential item was there before and is
+ * gone. A side that could not be read or parsed makes the identity "not comparable".
  */
 export function compareEverydayLogin(before, after) {
   if (before.credentialPresent === true && after.credentialPresent === false) {
@@ -528,6 +532,9 @@ export function compareEverydayLogin(before, after) {
   }
   if (before.readable && after.readable) {
     return { changed: !isDeepStrictEqual(before.identity, after.identity), comparable: true };
+  }
+  if ((before.readable && after.parsed) || (after.readable && before.parsed)) {
+    return { changed: true, comparable: true };
   }
   if (!before.readable && !after.readable && before.authStatus != null && after.authStatus != null) {
     return { changed: !isDeepStrictEqual(before.authStatus, after.authStatus), comparable: true };
@@ -1388,6 +1395,7 @@ async function lockedRelogin(ctx, options, {
     );
   }
   if (mode.action === 'confirm') lines.push(...mode.warnings);
+  stopIfInterrupted();
   if (listPrompt || lines.length > 0) {
     for (const line of lines) ctx.write(`${line}\n`);
     if (!ctx.interactive) throw new ReloginStop('a confirmation is needed, but this is not a terminal');
@@ -1521,6 +1529,7 @@ function sameTargetIdentity(a, b) {
 // ---------------------------------------------------------------------------
 
 async function defaultConfirm(question, { signal } = {}) {
+  if (signal?.aborted) return false;
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
     return await new Promise(resolveAnswer => {

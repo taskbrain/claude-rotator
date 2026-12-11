@@ -1072,6 +1072,32 @@ describe('relogin: first review round', () => {
     assert.equal(t.fake.spawned.length, 0);
   });
 
+  it('a signal while the state is read stops with 4 before the confirmation and releases the lock', async () => {
+    const asked = [];
+    const t = await setup({
+      reasons: { acct_a: { type: 'authentication_error' } },
+      interactive: true,
+      confirm: async question => { asked.push(question); return true; },
+    });
+    const inner = t.deps.request;
+    let sent = false;
+    t.deps.request = async (method, path, options) => {
+      if (!sent && path === '/internal/status') {
+        const locked = await lstat(lockPath(t)).then(() => true, () => false);
+        if (locked) {
+          sent = true;
+          t.signals.emit('SIGTERM');
+        }
+      }
+      return inner(method, path, options);
+    };
+    assert.equal(await t.run(['acct_a', '--force']), RELOGIN_EXIT.ABORTED, t.all());
+    assert.ok(sent, 'the signal was sent while the state was read');
+    assert.deepEqual(asked, [], 'the confirmation was not asked');
+    assert.equal(t.fake.spawned.length, 0);
+    await assert.rejects(lstat(lockPath(t)), { code: 'ENOENT' });
+  });
+
   it('F3: a signal after the sign-in stops before saving, cleans up and releases the lock', async () => {
     const t = await setup({
       fetchProfile: async () => {
@@ -1109,16 +1135,15 @@ describe('relogin: first review round', () => {
     await chmod(join(t.root, 'data', 'claude-rotator'), 0o700);
     await writeFile(lockPath(t), JSON.stringify({ pid: 999_999, startedAt: Date.now() - 3 * 60 * 60_000, timeoutMs: 600_000, nonce: 'old' }));
     t.deps.processAlive = pid => pid !== 999_999;
-    const results = await Promise.all([
-      t.run(['acct_a']).then(code => ({ code })),
-      (async () => {
-        const code = await t.run(['acct_a']);
-        // Let the other one finish once this one has been answered.
-        for (let i = 0; i < 400 && !holder.release; i += 1) await new Promise(done => setTimeout(done, 5));
-        holder.release?.();
-        return { code };
-      })(),
-    ]);
+    // Whichever run is refused first lets the other one's sign-in finish, so
+    // the test does not depend on which of the two takes the lock.
+    const runAndRelease = async () => {
+      const code = await t.run(['acct_a']);
+      for (let i = 0; i < 400 && !holder.release; i += 1) await new Promise(done => setTimeout(done, 5));
+      holder.release?.();
+      return { code };
+    };
+    const results = await Promise.all([runAndRelease(), runAndRelease()]);
     const codes = results.map(result => result.code).sort();
     assert.deepEqual(codes, [RELOGIN_EXIT.RECOVERED, RELOGIN_EXIT.REFUSED], t.all());
     assert.equal(t.fake.spawned.length, 1, 'only one browser sign-in');
@@ -1229,6 +1254,30 @@ describe('relogin: first review round', () => {
     t.deps.authStatus = async () => { throw new Error('not available'); };
     assert.equal(await t.run(['acct_a']), 0, t.all());
     assert.match(t.output(), /could not be compared before and after/);
+  });
+
+  it('identity fields that disappear from a parsed file are a change (12)', async () => {
+    const t = await setup({
+      behavior: async ({ service, keychain, child }) => {
+        await writeFile(join(t.home, '.claude.json'), JSON.stringify({ numStartups: 1 }));
+        keychain.add(service, newCredentialJson());
+        child.emit('exit', 0, null);
+      },
+    });
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.NORMAL_LOGIN_CHANGED, t.all());
+    assert.ok(!t.output().includes('could not be compared before and after'));
+  });
+
+  it('identity fields that appear in a parsed file are a change (12)', async () => {
+    const t = await setup({
+      everyday: { numStartups: 1 },
+      behavior: async ({ service, keychain, child }) => {
+        await writeFile(join(t.home, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'someone-new' } }));
+        keychain.add(service, newCredentialJson());
+        child.emit('exit', 0, null);
+      },
+    });
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.NORMAL_LOGIN_CHANGED, t.all());
   });
 
   it('F10: prints the reference line about times, size and mdat without values', async () => {
