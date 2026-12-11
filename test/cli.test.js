@@ -438,7 +438,7 @@ describe('runCli', () => {
     assert.deepEqual(imported, []);
     assert.match(
       io.output(),
-      /Run claude auth login --claudeai, then retry claude-rotator login\./,
+      /To sign in to a registered account again, run claude-rotator relogin <id>\. To register a new account, sign in to Claude Code with --claudeai, then retry\./,
     );
   });
 
@@ -462,7 +462,7 @@ describe('runCli', () => {
     assert.doesNotMatch(io.output(), /Imported account1/);
     assert.match(
       io.output(),
-      /Could not verify the current Claude Code login\. Run claude auth login --claudeai and retry,/,
+      /Could not verify the current Claude Code login\. To sign in to a registered account again, run claude-rotator relogin <id>\./,
     );
   });
 

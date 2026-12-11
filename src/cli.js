@@ -34,7 +34,7 @@ import {
   duplicateRefreshTokenAccountIds,
 } from './secret-store.js';
 import { renderStatus } from './monitor.js';
-import { readCurrentClaudeCredentials } from './claude-credentials.js';
+import { currentClaudeCredentialReference, readCurrentClaudeCredentials } from './claude-credentials.js';
 import { fetchProfile, isTokenExpiringSoon, refreshAccessToken } from './oauth.js';
 import {
   createNativeClaudeRefresher,
@@ -259,9 +259,24 @@ export async function runCli(argv = [], deps = {}) {
     }
 
     if (command === 'login') {
-      if (argValue(argv, '--json')) await loginJsonCommand({ argv, write, deps });
-      else await loginCurrentCommand({ argv, write, deps });
+      if (argValue(argv, '--json')) {
+        await loginJsonCommand({ argv, write, deps });
+        return 0;
+      }
+      if (!(await confirmEverydayLoginUse({ env, error, deps }))) return 1;
+      await loginCurrentCommand({ argv, write, deps });
       return 0;
+    }
+
+    if (command === 'relogin') {
+      const { runReloginCommand } = await import('./claude-relogin.js');
+      return await (deps.runRelogin || runReloginCommand)(argv.slice(1), {
+        ...deps,
+        write,
+        error,
+        env,
+        claudeLoginOverrideSource,
+      });
     }
 
     if (command === 'use-current') {
@@ -382,7 +397,8 @@ export function helpText() {
   claude-rotator refresh-usage
   claude-rotator prepare-resume [--json] [--refresh]
   claude-rotator accounts
-  claude-rotator login [--id <id>] [--name <email>]
+  claude-rotator login [--id <id>] [--name <email>]          (registers a new account; to sign in to a registered account again, use relogin)
+  claude-rotator relogin [<id>] [--check] [--force] [--verify-by-email] [--timeout <seconds>]
   claude-rotator login --id <id> --name <email> --json -             (read token JSON from stdin; keeps it out of argv)
   claude-rotator login --id <id> --name <email> --json <token-json>  (token appears in ps output and shell history)
   claude-rotator use-current [--name <email>] [--only]
@@ -516,6 +532,8 @@ async function runServer({ write }) {
     sessionViewWriter: writeSessionViewFile,
     sessionViewReservedPaths,
     serviceGeneration: process.env.CLAUDE_ROTATOR_SERVICE_GENERATION || null,
+    // 普段のログインを直接参照するときに読む置き場。health が返すだけの固定値。
+    credentialReference: currentClaudeCredentialReference({ env: process.env, home: homedir() }),
     // 要求ごとの使用量イベント（日付ごとの usage-events-YYYYMMDD.jsonl）。既定 ~/.config/claude-rotator/usage-events/、
     // CLAUDE_ROTATOR_USAGE_EVENTS_DIR で上書きできる。
     usageEventsDir: usageEventsDir(),
@@ -1101,6 +1119,31 @@ function parseTokenJson(json) {
   }
 }
 
+// `login` without --json imports the everyday Claude Code login. Signing in to
+// Claude Code for that replaces the everyday login, so say so first. A terminal
+// is asked; a script only gets the warning, so existing automation keeps working.
+async function confirmEverydayLoginUse({ env, error, deps }) {
+  if (env.CLAUDE_CONFIG_DIR) return true;
+  error(
+    'Warning: this changes the everyday Claude Code login. To sign in to a registered account again, ' +
+    'use claude-rotator relogin <id> (use login, as before, only to register a new account).\n',
+  );
+  const interactive = deps.isInteractive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (!interactive) return true;
+  const confirm = deps.confirm || confirmOnTerminal;
+  return Boolean(await confirm('Continue? [y/N] '));
+}
+
+async function confirmOnTerminal(question) {
+  const { createInterface } = await import('node:readline/promises');
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return /^y(es)?$/i.test((await rl.question(question)).trim());
+  } finally {
+    rl.close();
+  }
+}
+
 async function loginCurrentCommand({ argv, write, deps }) {
   const secret = deps.readCurrentCredentials
     ? await deps.readCurrentCredentials()
@@ -1108,7 +1151,8 @@ async function loginCurrentCommand({ argv, write, deps }) {
   if (!secret.refreshToken) {
     throw new Error(
       'Current Claude Code credentials do not include a refresh token. ' +
-      'Run claude auth login --claudeai, then retry claude-rotator login.'
+      'To sign in to a registered account again, run claude-rotator relogin <id>. ' +
+      'To register a new account, sign in to Claude Code with --claudeai, then retry.'
     );
   }
   const profile = await readProfileForLogin(secret, deps);
@@ -1118,7 +1162,9 @@ async function loginCurrentCommand({ argv, write, deps }) {
   if (!profile && !explicitId && !explicitName) {
     throw new Error(
       'Could not verify the current Claude Code login. ' +
-      'Run claude auth login --claudeai and retry, or pass both --id and --name for a known-good credential.'
+      'To sign in to a registered account again, run claude-rotator relogin <id>. ' +
+      'To register a new account, sign in to Claude Code with --claudeai and retry, ' +
+      'or pass both --id and --name for a known-good credential.'
     );
   }
   const name = argValue(argv, '--name') || profile?.email || argValue(argv, '--id') || nextAccountId(config);

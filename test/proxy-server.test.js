@@ -8129,7 +8129,7 @@ describe('createProxyServer', () => {
     const output = renderStatus(refresh.body.status, { now: 1000, columns: 200 });
     const reasonLine = output.split('\n').find(line => line.startsWith('reason: '));
     assert.match(reasonLine, /^reason: login expired \(cause=NATIVE_REFRESH_REAUTH_REQUIRED; detected /);
-    assert.match(reasonLine, / - run: claude-rotator login --id acct_1$/);
+    assert.match(reasonLine, / - run: claude-rotator relogin acct_1$/);
     assert.equal(reasonLine.match(/\(cause=([^;]+)/)?.[1], loggedCause);
     assert.match(output, /routes Fable: needs login \| Other: needs login/);
     assert.doesNotMatch(output, /oauth_refresh_failed|OAuth token refresh failed/);
@@ -13457,7 +13457,7 @@ describe('全滅時の終端応答を写像入口へ揃える', () => {
     // 503 の意味（認証情報が使えない）は status 画面が担う。文言は1文字も変えない。
     const status = await requestJson(`${proxy.url}/internal/status`);
     const output = renderStatus(status.body, { columns: 200 });
-    assert.match(output, /reason: login expired .* - run: claude-rotator login --id acct_a/);
+    assert.match(output, /reason: login expired .* - run: claude-rotator relogin acct_a/);
     assert.match(output, /needs login/);
     assert.doesNotMatch(output, /oauth_refresh_failed|OAuth token refresh failed/);
   });

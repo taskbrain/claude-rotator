@@ -188,6 +188,10 @@ export function createProxyServer({
   statePersistIntervalMs = STATE_PERSIST_INTERVAL_MS,
   platform = process.platform,
   serviceGeneration = null,
+  // live 参照で普段のログインを読む置き場の識別子（macOS は Keychain の service 名、Linux は
+  // 資格情報ファイルの絶対パス）。起動時に1回計算した固定値で、秘密ではない。
+  // GET /internal/health が返すだけで、読み取りには使わない。渡されなければ health に出さない。
+  credentialReference = null,
   // 試験用の注入口。本番は既定（DEFAULT_REQUEST_BODY_DRAIN）のまま。
   requestBodyDrain = DEFAULT_REQUEST_BODY_DRAIN,
   // 日付ごとの usage-events-YYYYMMDD.jsonl の出力先。**明示されたときだけ**書く（本番は src/cli.js の
@@ -976,8 +980,16 @@ export function createProxyServer({
           ...(serviceGeneration ? { serviceGeneration } : {}),
           // 読み取り口の有無。古い版は /internal/session/ を知らず上流へ転送してしまうので、
           // statusline 側はこれを見てから問い合わせる。
-          features: ['session-status'],
+          // `credential-mode` は下の3つの欄がある印。どれもメモリ内の値を読むだけで、状態を変えない。
+          features: ['session-status', 'credential-mode'],
           unattributedRateLimitCap: unattributedRateLimitCap.mode,
+          // 起動時に決めた資格情報の扱い（普段のログインを直接参照するか）。
+          allowLiveClaudeCodeCredentials,
+          // reload で扱いの変化を検出し、再起動するまで要求を拒否している状態か。
+          credentialOwnershipRestartRequired,
+          ...(typeof credentialReference === 'string' && credentialReference.length > 0
+            ? { credentialReference }
+            : {}),
         });
         return;
       }
