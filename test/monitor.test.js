@@ -287,7 +287,7 @@ describe('認証失効の表示', () => {
 
       assert.match(
         output,
-        /reason: login expired - run: claude-rotator login --id acct_1/,
+        /reason: login expired - run: claude-rotator relogin acct_1/,
         '何をすればよいかを1行で出す',
       );
       assert.doesNotMatch(output, new RegExp(type), '内部の型名を画面へ出さない');
@@ -342,7 +342,7 @@ describe('認証失敗の原因コードと検出時刻の表示', () => {
 
     assert.match(
       output,
-      /reason: login expired \(cause=NATIVE_REFRESH_REAUTH_REQUIRED; detected 06\/04 17:00 JST\) - run: claude-rotator login --id acct_1/,
+      /reason: login expired \(cause=NATIVE_REFRESH_REAUTH_REQUIRED; detected 06\/04 17:00 JST\) - run: claude-rotator relogin acct_1/,
       '原因と検出時刻を足しても、何をすればよいかの案内は消えない',
     );
     assert.doesNotMatch(output, /expired at|expires at/, '検出時刻を「満了時刻」と読める書き方にしない');
@@ -353,19 +353,19 @@ describe('認証失敗の原因コードと検出時刻の表示', () => {
     onlyCause.accounts[0].unavailableReason.cause = 'http-401';
     assert.match(
       renderStatus(onlyCause, { now, columns: 200 }),
-      /reason: login expired \(cause=http-401\) - run: claude-rotator login --id acct_1/,
+      /reason: login expired \(cause=http-401\) - run: claude-rotator relogin acct_1/,
     );
 
     const onlyDetectedAt = authExpiredStatus('oauth_refresh_failed');
     onlyDetectedAt.accounts[0].unavailableReason.at = '2026-06-04T08:00:00.000Z';
     assert.match(
       renderStatus(onlyDetectedAt, { now, columns: 200 }),
-      /reason: login expired \(detected 06\/04 17:00 JST\) - run: claude-rotator login --id acct_1/,
+      /reason: login expired \(detected 06\/04 17:00 JST\) - run: claude-rotator relogin acct_1/,
     );
 
     assert.match(
       renderStatus(authExpiredStatus('oauth_refresh_failed'), { now, columns: 200 }),
-      /reason: login expired - run: claude-rotator login --id acct_1/,
+      /reason: login expired - run: claude-rotator relogin acct_1/,
       '旧い state から復元した理由には何も足さない（1文字も変わらない）',
     );
   });
@@ -376,7 +376,7 @@ describe('認証失敗の原因コードと検出時刻の表示', () => {
 
     assert.match(
       renderStatus(status, { now, columns: 200 }),
-      /reason: login expired - run: claude-rotator login --id acct_1/,
+      /reason: login expired - run: claude-rotator relogin acct_1/,
     );
   });
 
@@ -399,7 +399,7 @@ describe('認証失敗の原因コードと検出時刻の表示', () => {
 
     assert.match(
       output,
-      /reason: login expired \(cause=NATIVE_REFRESH_REAUTH_REQUIRED; detected 06\/04 17:00 JST\) - run: claude-rotator login --id acct_1/,
+      /reason: login expired \(cause=NATIVE_REFRESH_REAUTH_REQUIRED; detected 06\/04 17:00 JST\) - run: claude-rotator relogin acct_1/,
       '再起動を挟んでも、原因と「1時間前に検出した」ことが画面から読める',
     );
     assert.match(output, /needs login/, 'routing の needs login 表示も従来どおり');

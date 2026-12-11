@@ -59,3 +59,20 @@ export async function readCurrentClaudeCredentials({
   const path = join(claudeConfigDir(env, home), '.credentials.json');
   return parseClaudeCredentials(await readFileImpl(path, 'utf8'));
 }
+
+/**
+ * The place `readCurrentClaudeCredentials` reads the current Claude Code login
+ * from, as a non-secret identifier: the Keychain service name on macOS, the
+ * absolute path of the credentials file elsewhere. Computed the same way as the
+ * read, without touching the credential.
+ */
+export function currentClaudeCredentialReference({
+  platform = process.platform,
+  home = homedir(),
+  env = process.env,
+} = {}) {
+  if (platform === 'darwin') {
+    return claudeKeychainServiceName(env.CLAUDE_CONFIG_DIR ? claudeConfigDir(env, home) : null);
+  }
+  return join(claudeConfigDir(env, home), '.credentials.json');
+}

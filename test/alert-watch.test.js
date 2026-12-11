@@ -519,9 +519,9 @@ describe('expiry stages: boundaries and progression', () => {
     await until(clock, 9 * DAY);
     assert.equal(fake.calls.postWebhook.length, 4);
     assert.equal(fake.calls.notifyMac[0].body,
-      'claude-rotator: login expires within 7 days: alpha-example.\nRun: claude-rotator login --id alpha-example');
+      'claude-rotator: login expires within 7 days: alpha-example.\nRun: claude-rotator relogin alpha-example --force');
     assert.equal(fake.calls.notifyMac[3].body,
-      'claude-rotator: login expired: alpha-example.\nRun: claude-rotator login --id alpha-example');
+      'claude-rotator: login expired: alpha-example.\nRun: claude-rotator relogin alpha-example');
     watch.stop();
   });
 
@@ -932,7 +932,7 @@ describe('expiry stages: the remembered stages', () => {
       'claude-rotator: login expires within 7 days for 2 account(s): bra…, cha…. Run "claude-rotator status" on the Mac.',
     ]);
     assert.deepEqual(fake.calls.notifyMac.map(call => call.body), [
-      'claude-rotator: login expires within 7 days: bravo-example, charlie-example.\nRun: claude-rotator login --id bravo-example\nRun: claude-rotator login --id charlie-example',
+      'claude-rotator: login expires within 7 days: bravo-example, charlie-example.\nRun: claude-rotator relogin bravo-example --force\nRun: claude-rotator relogin charlie-example --force',
     ]);
     watch.stop();
   });
@@ -1131,7 +1131,7 @@ describe('expiry stages: batching', () => {
       'claude-rotator: login expires within 7 days for 2 account(s): alp…, bra…. Run "claude-rotator status" on the Mac.',
     ]);
     assert.deepEqual(fake.calls.notifyMac.map(call => call.body), [
-      'claude-rotator: login expires within 7 days: alpha-example, bravo-example.\nRun: claude-rotator login --id alpha-example\nRun: claude-rotator login --id bravo-example',
+      'claude-rotator: login expires within 7 days: alpha-example, bravo-example.\nRun: claude-rotator relogin alpha-example --force\nRun: claude-rotator relogin bravo-example --force',
     ]);
     watch.stop();
   });
@@ -1341,7 +1341,7 @@ describe('W6 what leaves the machine', () => {
       assert.ok(!slack.includes(marker), `webhook text carries ${marker}`);
     }
     const mac = fake.calls.notifyMac.map(call => `${call.title}\n${call.body}`).join('\n');
-    assert.ok(mac.includes(`Run: claude-rotator login --id ${id}`));
+    assert.ok(mac.includes(`Run: claude-rotator relogin ${id}`));
     assert.ok(!mac.includes('MARKER'));
     assert.deepEqual(fake.calls.postWebhook.map(call => call.urlFile), [URL_FILE]);
 
@@ -1498,7 +1498,7 @@ describe('W8 queue limit', () => {
     watch.noteRefreshSucceeded('acct01-example');
     await drain();
     assert.equal(watch.statusSection().queued, 0);
-    assert.ok(macText().includes('Run: claude-rotator login --id acct21-example'), 'the queue was delivered');
+    assert.ok(macText().includes('Run: claude-rotator relogin acct21-example'), 'the queue was delivered');
     assert.ok(!macText().includes('working again: acct01-example'));
     watch.stop();
   });
@@ -1522,8 +1522,8 @@ describe('W8 queue limit', () => {
     assert.equal(watch.statusSection().dropped, 2);
     await drain();
     assert.equal(watch.statusSection().queued, 0);
-    assert.ok(macText().includes('Run: claude-rotator login --id acct21-example'), 'the queue was delivered');
-    assert.ok(!macText().includes('Run: claude-rotator login --id acct02-example'), 'the first message was dropped');
+    assert.ok(macText().includes('Run: claude-rotator relogin acct21-example'), 'the queue was delivered');
+    assert.ok(!macText().includes('Run: claude-rotator relogin acct02-example'), 'the first message was dropped');
     assert.ok(!macText().includes('working again: acct02-example'));
     assert.ok(!texts(fake).some(text => text.includes('working again')));
     // acct00, then acct03 to acct21: a message left with no line is not sent.
@@ -1543,7 +1543,7 @@ describe('W8 queue limit', () => {
     await drain();
     assert.equal(watch.statusSection().queued, 0);
     const text = macText();
-    const first = text.indexOf('Run: claude-rotator login --id acct05-example');
+    const first = text.indexOf('Run: claude-rotator relogin acct05-example');
     const recovery = text.indexOf('working again: acct05-example');
     assert.ok(first >= 0, 'the first message was delivered');
     assert.ok(recovery > first, 'the recovery line came after it');
@@ -1602,7 +1602,7 @@ describe('W8 queue limit', () => {
     }
     assert.equal(watch.statusSection().queued, 0);
     const macText = fake.calls.notifyMac.map(call => call.body).join('\n');
-    assert.ok(macText.includes('Run: claude-rotator login --id acct19-example'), 'the queue was delivered');
+    assert.ok(macText.includes('Run: claude-rotator relogin acct19-example'), 'the queue was delivered');
     assert.ok(!macText.includes('of follow-up requests'), 'the dispersion message was dropped');
     assert.ok(!macText.includes('routing is back to normal'));
     assert.ok(!texts(fake).some(text => text.includes('routing is back to normal')));
