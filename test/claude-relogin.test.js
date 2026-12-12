@@ -20,6 +20,7 @@ import {
   reloginTier,
   RELOGIN_EXIT,
   runReloginCommand,
+  VERIFIED_CLAUDE_CODE_VERSIONS,
 } from '../src/claude-relogin.js';
 import { claudeKeychainServiceName } from '../src/claude-keychain.js';
 import { claudeLoginOverrideSource, runCli } from '../src/cli.js';
@@ -521,6 +522,52 @@ describe('relogin <id>: refusals write nothing', () => {
       await assert.rejects(lstat(t.reloginDir), { code: 'ENOENT' });
     });
   }
+
+  it('lists Claude Code 2.1.345 as verified with email pre-fill (checked on a real machine 2026-12-12)', () => {
+    assert.deepEqual(
+      VERIFIED_CLAUDE_CODE_VERSIONS.filter(entry => entry.version === '2.1.345'),
+      [{ version: '2.1.345', prefillEmail: true }],
+    );
+    assert.ok(Object.isFrozen(VERIFIED_CLAUDE_CODE_VERSIONS));
+    for (const entry of VERIFIED_CLAUDE_CODE_VERSIONS) {
+      assert.match(entry.version, /^\d+\.\d+\.\d+$/);
+      assert.equal(typeof entry.prefillEmail, 'boolean');
+    }
+  });
+
+  it('accepts 2.1.345 from the built-in verified list and pre-fills the email', async () => {
+    const t = await setup();
+    t.deps.verifiedVersions = VERIFIED_CLAUDE_CODE_VERSIONS;
+    t.deps.claudeVersion = async () => '2.1.345 (Claude Code)\n';
+    assert.equal(await t.run(['acct_a']), 0, t.all());
+    assert.deepEqual(t.fake.spawned[0].args, ['auth', 'login', '--claudeai', '--email', 'alpha@example.com']);
+  });
+
+  it('stops before anything is created for a version that is not in the built-in verified list', async () => {
+    const t = await setup();
+    t.deps.verifiedVersions = VERIFIED_CLAUDE_CODE_VERSIONS;
+    t.deps.claudeVersion = async () => '2.1.341 (Claude Code)\n';
+    const before = await t.configBytes();
+    assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.REFUSED);
+    await assertNothingWritten(t, before);
+    assert.match(t.errors(), /not a version verified for relogin/);
+    assert.equal(t.fake.spawned.length, 0);
+    await assert.rejects(lstat(t.reloginDir), { code: 'ENOENT' });
+  });
+
+  it('does not accept a pre-release build such as 2.1.345-beta.1 as the verified version 2.1.345', async () => {
+    for (const reported of ['2.1.345-beta.1 (Claude Code)\n', '2.1.345+build (Claude Code)\n', '2.1.346-beta.1 (Claude Code)\nPrevious version: 2.1.345\n']) {
+      const t = await setup();
+      t.deps.verifiedVersions = VERIFIED_CLAUDE_CODE_VERSIONS;
+      t.deps.claudeVersion = async () => reported;
+      const before = await t.configBytes();
+      assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.REFUSED, reported);
+      await assertNothingWritten(t, before);
+      assert.match(t.errors(), /not a version verified for relogin/);
+      assert.equal(t.fake.spawned.length, 0);
+      await assert.rejects(lstat(t.reloginDir), { code: 'ENOENT' });
+    }
+  });
 
   it('uses a verified version from the native installer folder before PATH', async () => {
     const t = await setup({ verifiedVersions: [{ version: '2.1.340', prefillEmail: false }] });

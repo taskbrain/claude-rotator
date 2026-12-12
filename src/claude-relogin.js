@@ -61,7 +61,9 @@ const execFileAsync = promisify(execFile);
  * verified that way belong here: `{ version: 'x.y.z', prefillEmail: boolean }`.
  * A version that is not listed stops relogin before a browser is opened.
  */
-export const VERIFIED_CLAUDE_CODE_VERSIONS = Object.freeze([]);
+export const VERIFIED_CLAUDE_CODE_VERSIONS = Object.freeze([
+  Object.freeze({ version: '2.1.345', prefillEmail: true }),
+]);
 
 export const RELOGIN_EXIT = Object.freeze({
   RECOVERED: 0,
@@ -414,7 +416,7 @@ async function resolveClaude(ctx) {
 async function reportedVersion(ctx, path) {
   try {
     const output = await ctx.claudeVersion(path);
-    return String(output || '').match(/(\d+\.\d+\.\d+)/)?.[1] || null;
+    return String(output || '').match(/^\s*(?:claude\s+)?(\d+\.\d+\.\d+)(?:\s+\(Claude Code\))?\s*$/)?.[1] || null;
   } catch {
     return null;
   }
