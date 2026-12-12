@@ -556,7 +556,7 @@ describe('relogin <id>: refusals write nothing', () => {
   });
 
   it('does not accept a pre-release build such as 2.1.345-beta.1 as the verified version 2.1.345', async () => {
-    for (const reported of ['2.1.345-beta.1 (Claude Code)\n', '2.1.345+build (Claude Code)\n']) {
+    for (const reported of ['2.1.345-beta.1 (Claude Code)\n', '2.1.345+build (Claude Code)\n', '2.1.346-beta.1 (Claude Code)\nPrevious version: 2.1.345\n']) {
       const t = await setup();
       t.deps.verifiedVersions = VERIFIED_CLAUDE_CODE_VERSIONS;
       t.deps.claudeVersion = async () => reported;

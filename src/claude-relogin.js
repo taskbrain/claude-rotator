@@ -416,7 +416,7 @@ async function resolveClaude(ctx) {
 async function reportedVersion(ctx, path) {
   try {
     const output = await ctx.claudeVersion(path);
-    return String(output || '').match(/(?<![\w.+-])(\d+\.\d+\.\d+)(?![\w.+-])/)?.[1] || null;
+    return String(output || '').match(/^\s*(?:claude\s+)?(\d+\.\d+\.\d+)(?:\s+\(Claude Code\))?\s*$/)?.[1] || null;
   } catch {
     return null;
   }
