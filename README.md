@@ -283,7 +283,7 @@ Ubuntu の installer は systemd サービス用に `~/.config/claude-rotator/ru
 
 重要: `claude auth login --claudeai` や `claude-rotator login` は、Claude Code 側の現在ログインを変更したり、そのログインを rotator の候補一覧へ取り込んだりする操作です。実際に API リクエストで使われるアカウントは、リクエストのモデルと `claude-rotator status` の `Routing availability` からその都度決まります。ヘッダーの `current` は基本となる現在位置ですが、Fable 固有枠だけが枯渇した場合などは、`current` を変えずに Fable リクエストだけを別アカウントへ送ります。別アカウントでログインして `claude-rotator login` しても、それだけでは `current` は切り替わりません。
 
-インストール中の通常セッションは gateway auth が `/login` より優先されるため、`claude auth status` は rotator 内の `current` やモデル別ルーティング先を示しません。gateway の base URL と認証元変数は対話セッションの `/status` で確認できます。アカウントを再取り込みするときは、明示的に `claude auth login --claudeai` を完了してから `claude-rotator login` を実行し、取り込み結果は `claude-rotator accounts` または `claude-rotator status` で確認してください。
+インストール中の通常セッションは gateway auth が `/login` より優先されるため、`claude auth status` は rotator 内の `current` やモデル別ルーティング先を示しません。gateway の base URL と認証元変数は対話セッションの `/status` で確認できます。登録済みアカウントにログインし直すときは `claude-rotator relogin <id>` を使い（[登録済みアカウントの再ログイン](#登録済みアカウントの再ログインrelogin)）、結果は `claude-rotator accounts` または `claude-rotator status` で確認してください。
 
 `use-current` は、gateway credential や API key など `/login` より優先される認証を一切設定せず、proxy を手動運用する場合だけの互換モードです。通常の `install` では gateway auth が `/login` より優先され、Claude Code 自身が保存済み `/login` を更新しなくなるため使用できません。通常運用では `claude-rotator login` で各アカウントを保存してください。旧 `current` を移行する場合は、先に `claude-rotator remove current` を実行してから `claude auth login --claudeai` と `claude-rotator login` を順に実行します。互換モードの自動検査対象は shell 環境と user settings です。project / local / managed settings の実効認証は Claude Code の `/status` でも確認し、override があれば使用しないでください。
 複数アカウントを個別に保存して切り替える場合は、各アカウントで Claude Code にログインしてから `claude-rotator login` を実行します。
@@ -316,7 +316,7 @@ claude-rotator doctor
 
 - `current` は live account 専用 ID です。`login --id current` や `import-current --id current` では使えません。
 - `claude-rotator login` は profile から `accountUuid` を取得し、同じ Claude アカウントが既に登録済みなら既存 account を更新します。
-- `claude-rotator login` は、現在の Claude Code 認証に refresh token がない場合や profile API で検証できない場合、`account1` のような仮 ID で登録せずにエラーで停止します。`claude auth status` が logged in を返しても API 用 OAuth token が失効している場合があるため、その場合は `claude auth login --claudeai` をやり直してから再実行してください。
+- `claude-rotator login` は、現在の Claude Code 認証に refresh token がない場合や profile API で検証できない場合、`account1` のような仮 ID で登録せずにエラーで停止します。`claude auth status` が logged in を返しても API 用 OAuth token が失効している場合があります。登録済みのアカウントなら `claude-rotator relogin <id>` でログインし直してください。
 - 明示した `--id` が既存の `accountUuid` と衝突する場合は、重複登録せずにエラーを出します。既存 ID を使うか、先に `claude-rotator remove <account>` で整理してください。
 
 認証情報の保存先:
@@ -334,6 +334,25 @@ claude-rotator status
 ```
 
 追加したアカウントの 5時間枠または 7日枠が 100% の場合、そのアカウントは `exhausted` と表示され、自動切り替え先にはなりません。
+
+### 登録済みアカウントの再ログイン（relogin）
+
+登録済みのアカウントのログインが切れたときは、次の1つのコマンドでログインし直します。普段の Claude Code のログイン（`~/.claude.json` と Keychain の項目 `Claude Code-credentials`）には触れません。
+
+```bash
+claude-rotator relogin            # ログインし直す必要があるアカウントの一覧と、次に打つコマンド
+claude-rotator relogin <id>       # そのアカウントだけをログインし直す
+claude-rotator relogin <id> --check   # 何をするかの表示だけ（ログインも書き込みもしない）
+```
+
+- 公式の `claude auth login --claudeai` を、使い捨ての `CLAUDE_CONFIG_DIR` の中で起動します。ブラウザでのサインインは人が行います。
+- サインインした口座が登録のアカウントと違うときは、何も書かずに止まります（終了コード2）。
+- 保存の前に `config.json` の控えを `~/.config/claude-rotator/backups/` に作り、対象の1行だけを書き換えます。保存の後に常駐 server へ reload を送り、回復を確かめます。
+- 一時的な不調や正常なアカウントは `--force` を付けたときだけ対象にします。
+- 検証済みの Claude Code の版でだけ動きます。表に無い版では、ブラウザを開く前に止まります。
+- 終了コード: 0 回復を確認／1 実行前の拒否／2 別の口座／3 設定が途中で変わった／4 中断・時間切れ／10 保存・reload 済みだが回復は未確認／11 保存済み・reload 失敗／12 普段のログインの変化を検出／13 書き込みが途中までで状態が不明（もう一度 relogin）／14 保存済み・server の再起動が必要。
+
+**注意**: 登録済みアカウントにログインし直すために、普段の `claude` で `/login` や `claude auth login` をしないでください。普段のログインが入れ替わります。`claude-rotator login` は新しいアカウントを初めて登録するときに使います（実行すると、普段のログインが変わる旨の注意が出ます）。
 
 ### この PC の現在ログインだけを使う場合
 
@@ -429,13 +448,11 @@ OAuth Usage API は 429 を返しやすいため、usage 取得はデフォル�
 
 - `oauth_refresh_retry`: token を渡す前の一時的なローカル失敗です。5分後に再試行し、他アカウントの処理は続けます。
 - `oauth_refresh_rate_limit`: provider が更新をレート制限しています。`Retry-After` の範囲で再試行します。
-- `oauth_refresh_failed`: token を渡した後の結果を安全に確定できなかったため、そのアカウントを停止しています。次を実行して再登録してください。
-  - この `oauth_refresh_failed` には、**保存済みのリフレッシュ資格情報自体が期限切れになり、再ログインが必要な場合**も含みます。利用量の更新でこれを検出したときは、そのアカウントに付いていた直前の理由（たとえば枠切れの回復待ち）のままにせず、再ログインが必要な状態として分類します。`status` の口座カードには `reason: login expired - run: claude-rotator login --id <id>`、Routing availability には `needs login` と表示します。枠の回復を待っても直らないため、上のコマンドで再ログインしてください。資格情報ロックの待ち時間切れや更新コマンドのタイムアウトなど、再試行で回復する一時的な失敗は、従来どおりこの分類には入りません。
+- `oauth_refresh_failed`: token を渡した後の結果を安全に確定できなかったため、そのアカウントを停止しています。次を実行してログインし直してください。
+  - この `oauth_refresh_failed` には、**保存済みのリフレッシュ資格情報自体が期限切れになり、再ログインが必要な場合**も含みます。利用量の更新でこれを検出したときは、そのアカウントに付いていた直前の理由（たとえば枠切れの回復待ち）のままにせず、再ログインが必要な状態として分類します。`status` の口座カードには `reason: login expired - run: claude-rotator relogin <id>`、Routing availability には `needs login` と表示します。枠の回復を待っても直らないため、上のコマンドで再ログインしてください。資格情報ロックの待ち時間切れや更新コマンドのタイムアウトなど、再試行で回復する一時的な失敗は、従来どおりこの分類には入りません。
 
 ```bash
-claude auth login --claudeai
-claude-rotator login
-claude-rotator refresh-usage
+claude-rotator relogin <id>
 claude-rotator status
 ```
 
@@ -572,7 +589,7 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 - **全アカウントが使えずに終端する要求は、現在アカウントの資格情報の状態（認証失効・更新 cooldown）に関わらず必ずこの写像経路を通ります**（v0.3.0 での変更。v0.2.2 までは資格情報の分岐が先にあり、その場合だけ写像器を呼ばずに **503** を返していたため、529 を合図にしている `fallbackModel` の退避が働きませんでした）。写像が成立したときの終端は **529**（`bothUnusableStatus` が `403` なら 403、`recoveryWaitEnabled: true` なら 429）で、写像しないと決まったとき（`degradeMapping` が無効・台帳が全枯渇ではない）は従来どおり 503 です。
 - **本機能が生成する** 403 は、Claude 側の全枯渇と GPT 側の利用不可が同時に成立したときだけです。応答本文には、両者のうち最も早い回復見込み時刻を添えます。なお、ブリッジへの接続拒否・接続タイムアウト・アイドルタイムアウトは本機能とは無関係に従来どおり 403 を返します（`outcome` の値で区別できます）。
 - **GPT 側の認証が切れたときは止めずに退避させます。** ブリッジが契約ヘッダ付きで 403 を返し、その理由が「ログイン切れ」（`codex_needs_login`）または「資格情報を読めない」（`codex_credentials_unavailable`）のときだけ、claude-rotator は **529 へ書き換えて**返し、Claude Code を `fallbackModel` の次の要素（Opus 等）へ退避させます。作業を止めないためです。両方とも使えないときの停止は従来どおり `bothUnusableStatus`（既定 `403`）が決めます。契約ヘッダの無い 403、およびモデル未割り当て（`codex_no_account_for_model`）の 403 は、従来どおりそのまま返します。
-- Claude 側のアカウントの認証が切れたときは、`status` の口座カードに `reason: login expired - run: claude-rotator login --id <id>` と表示し、Routing availability では `unknown` ではなく `needs login` と表示します。
+- Claude 側のアカウントの認証が切れたときは、`status` の口座カードに `reason: login expired - run: claude-rotator relogin <id>` と表示し、Routing availability では `unknown` ではなく `needs login` と表示します。
 - 学習した GPT 側の状態はメモリ上にだけ保持し、`POST /internal/reload`（設定の再読み込み）で初期化されます。
 - **`recoveryWaitEnabled: true` のときだけ変わること**（`false` の既定では何も変わりません）:
   - **両方とも使えないとき**、403（明示停止）ではなく **429 `rate_limit_error` ＋ `Retry-After: 30`** を返します。Claude Code は 403 を再試行も退避もしないためその場で停止しますが、429 なら同じモデルのまま自動で再試行を続けます。**画面にエラーは出ますが、セッションは終了しません。**
@@ -620,7 +637,7 @@ onでは、新鮮な候補も有効な過去観測による候補も無い場合
 - **写像した応答には理由ヘッダ `x-claude-rotator-reason` を1本だけ付けます。** 値は次の3つだけで、529 でも 403 でも同じ1本が付きます。写像しなかった応答と `degradeMapping` を書いていない構成には付きません。
     - `quota_exhausted` — 共通枠・系列枠の枯渇です。**待てば回復します。**
     - `credential_cooldown` — 資格情報の更新が待機中（cooldown）です。**待てば回復します。**
-    - `credential_login_required` — 認証が失効しています。**人が `claude-rotator login` を実行するまで回復しません。**
+    - `credential_login_required` — 認証が失効しています。**人が `claude-rotator relogin <id>` を実行するまで回復しません。**
 - 理由は「いま選ばれているアカウント1つ」ではなく**登録済みの全アカウント**を見て決めます。1つでも再ログインが必要なら `credential_login_required`、そうでなく1つでも cooldown 中なら `credential_cooldown`、どのアカウントにも資格情報の問題が無ければ `quota_exhausted` です。受け取った側が「待てばよいのか、人を呼ぶ必要があるのか」だけで分岐できるようにするためです。
 - 全アカウントが使えずに終端した要求（内部経路 `mapPath=d`）も、写像したときだけ proxy ログ行を1行残し、行末に `mapPath=d` と `rotatorReason=<上記の3値>` を付けます（写像しなければ従来どおり行は増えません）。
 - ログの `outcome` は `forwarded` / `forwarded-mapped`（529 を 403 へ、または認証失効の 403 を 529 へ書き換えた）/ `bridge-unreachable` / `bridge-connect-timeout` / `bridge-idle-timeout` / `bridge-stream-error` / `unavailable-accounts-local`（全アカウントが使えずに終端した要求を写像したときの行）に分かれ、`degradeReason` `upstreamStatus` `gptPoolState` `claudePoolState` `mappedFrom` / `mappedTo` などを、値があるときだけ行末へ追記します（値が1つも無ければ行は従来と同一です）。
@@ -741,11 +758,11 @@ Webhook は Slack 互換の Incoming Webhook（`{"text": "..."}` を JSON で PO
 - **送り先の散らばり** — `sessionAffinity` の `mode` が `on` のとき、同じセッションの続きのリクエストが前と別のアカウントへ送られた割合が、直近60分で 2% 以上になった（続きのリクエストが300件未満の間は判定せず、1% 未満で戻ります）。
 - **回復と念押し** — 再ログインが要る・更新の失敗が続く・送り先の散らばりを知らせた後に直れば、回復の知らせを送ります。6時間たっても続いているものは、頭に `Still unresolved:` を付けてまとめて送り直します。
 
-60秒の間に生じた知らせは1通にまとめます。文は英語です。Webhook の本文にはアカウント id の先頭3字だけを、macOS の通知には id の全部と `claude-rotator login --id <id>` を載せます。アカウント名・トークン・セッション ID は載せません。
+60秒の間に生じた知らせは1通にまとめます。文は英語です。Webhook の本文にはアカウント id の先頭3字だけを、macOS の通知には id の全部と `claude-rotator relogin <id>`（期限の前の知らせでは `--force` 付き）を載せます。アカウント名・トークン・セッション ID は載せません。
 
 ログインの期限の知らせは、送った段を設定のフォルダの `alert-expiry.json`（持ち主だけが読み書きできる権限）に覚えるので、server を再起動しても同じ段を知らせ直しません。このファイルに持つのは、アカウントの id と期限の時刻と段だけです。ファイルを消した・読めない・形が違うときは無いものとして扱い、そのとき当たっている段を1回知らせ直すことがあります。そのときも server は止まらず、ログの行も出しません。`alerts` を書いていなければ、このファイルを読みも書きもしません。
 
-設定は常駐 server の再起動か `POST /internal/reload`（`claude-rotator login` の後にも走ります）で読み直します。
+設定は常駐 server の再起動か `POST /internal/reload`（`claude-rotator login`・`relogin` の後にも走ります）で読み直します。
 
 **注意:**
 
@@ -1035,7 +1052,7 @@ usage: codex-rotator login --label <name> --stop <percent> --resume <percent> [-
 - `--label` は英小文字・数字・`_`・`-` の1〜32文字（先頭は英小文字か数字）です。
 - 流れ（前の手順が通らなければ、次の手順へ進みません）
   1. 引数と設定を確かめます（ラベルが未登録か、新しいフォルダが `~/.codex` やほかの口座のフォルダと重ならないか、本物の `codex` が見つかるか、登録済みの口座の資格情報がどれも読めるか）。通らなければ、フォルダを作らず、ログインも始めずに終わります。
-  2. `accountsDir` の直下に、名前が UUID の新しいフォルダを作り、`config.toml`（下の守りの節の第2層。資格情報をファイルに保存する指定、コネクタとプラグインの機能を止める `[features]` の表、フィードバックの送信を止める `[feedback]` の表）を置きます。
+  2. `accountsDir` の直下に、名前が UUID の新しいフォルダを作り、`config.toml`（下の守りの節の第2層。資格情報をファイルに保存する指定、コネクタとプラグインの機能を止める `[features]` の表、フィードバックの送信を止める `[feedback]` の表）を置きます。`~/.codex/AGENTS.md` が普通のファイル（または普通のファイルへのリンク）としてあれば、そのフォルダに `AGENTS.md` の名前で、それを指す相対のシンボリックリンクも置きます（無いとき・置けないときは置かずに進みます）。
   3. そのフォルダを `CODEX_HOME` にして `codex -c cli_auth_credentials_store="file" login` を起動します。Codex の画面のとおりにログインしてください。資格情報は、そのフォルダの `auth.json` に書かれます。
   4. 書かれた資格情報が、登録済みのほかの口座と同じアカウントでないことを確かめてから、設定に1件追記します。
 - 成功すると 0 で終わり、次の行を標準エラーに出します（設定を新しく作ったときは、2行の間に上の初回の作成の1行が入ります）。
@@ -1326,7 +1343,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 
 ### 口座のフォルダで起動したときの守り
 
-口座のフォルダを `CODEX_HOME` にして起動した Codex は、ふつうは `~/.codex` の設定・指示書（`AGENTS.md`）・MCP サーバ・フック・規則を読みません。そのため、`~/.codex` に置いた遮断（たとえば、コネクタの一部の道具を切る設定）も効きません。ただし、exec を実行したフォルダによっては、`~/.codex/config.toml` がプロジェクトの設定として読まれます（下の「守りの対象外」の、ホームのフォルダの項）。codex-rotator は、口座のフォルダで起動するときに次の守りを付けます。
+口座のフォルダを `CODEX_HOME` にして起動した Codex は、ふつうは `~/.codex` の設定・MCP サーバ・フック・規則を読みません。そのため、`~/.codex` に置いた遮断（たとえば、コネクタの一部の道具を切る設定）も効きません。指示書（`AGENTS.md`）は、login が新しく作る口座のフォルダにだけ `~/.codex/AGENTS.md` を指すリンクを置きます（上の login の流れの 2.）。login は、既にある口座のフォルダの `AGENTS.md` を足さず、変えません。ただし、exec を実行したフォルダによっては、`~/.codex/config.toml` がプロジェクトの設定として読まれます（下の「守りの対象外」の、ホームのフォルダの項）。codex-rotator は、口座のフォルダで起動するときに次の守りを付けます。
 
 - **第1層（起動のたびに付ける指定）**：exec は、`codex` の引数の先頭に、必ず次をこの順で付けます。口座のフォルダの `config.toml` の中身に依りません。
 
@@ -1418,7 +1435,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
   - 起動の後にセッションの中でつながるコネクタを、codex-rotator は技術的に塞いでいません。守りは、起動の直前の点検が確かめる範囲（`apps` と `plugins` が `false`、MCP サーバが0件）に限ります。実機では、点検を通って起動したセッションで、対話の中で作業フォルダを信頼した後、そのプロジェクトの `.codex/config.toml` に `apps`・`plugins`・`connectors` を `true` にする設定があったとき、`/mcp` の一覧にコネクタ（`codex_apps`）が `connected` と出たのを見ています。
   - ホームのフォルダ（`~/.codex` を含むフォルダ）を、口座のセッションで信頼しないでください。信頼すると、`~/.codex` の設定・フック・規則が、プロジェクトの設定として読まれうるためです。
   - exec を実行したフォルダがホームのフォルダそのもののとき、または根（既定は `.git` のあるフォルダ）がホームのフォルダかそれより上にあるときは、Codex CLI の設定の探し方では、`~/.codex/config.toml` がプロジェクトの設定として読まれます。ホームのフォルダを信頼していなければ効きませんが、信頼していれば効きます（前の項）。引数の無い対話は、上の設定のフォルダの点検で、開く前に止まりますが、非対話の exec はこの点検をしません。起動ごとの点検が止めるのは MCP サーバと `apps`・`plugins` だけで、ほかの設定（モデルと送り先、承認の方針、`-s` を付けないときのサンドボックス、`notify`、フックなど）は止めません。`codex-rotator exec` は、ホームのフォルダの下にある、`.git` を持つプロジェクトのフォルダで実行してください。ホームのフォルダを信頼した記録が口座のフォルダの `config.toml` にあれば、上の手順で消してください（v0.5.0 ではホームのフォルダから引数の無い対話を開けたので、そのときの記録が残っていることがあります）。
-- **指示書を置く手順**：口座のセッションで使いたい指示書（`AGENTS.md`）は、口座のフォルダに自分で置いてください。codex-rotator は `~/.codex` の中を読まず、写しもしません。
+- **指示書を置く手順**：login が新しく作る口座のフォルダには、`~/.codex/AGENTS.md` を指すリンクを `AGENTS.md` の名前で置きます（上の login の流れの 2.）。codex-rotator は元の中身を読まず、写しもしません。既にある口座のフォルダや、別の指示書を使いたい口座では、使いたい指示書（`AGENTS.md`）を口座のフォルダに自分で置いてください。リンクのある口座のフォルダの `AGENTS.md` へ書き込むと、リンクの先の `~/.codex/AGENTS.md` が変わります。口座専用の指示書にするときは、先に口座のフォルダのリンクを消してから、同じ名前のファイルを置いてください。
 - **フック**：プロジェクトのフックで守りを掛けているときは、口座のフォルダごとに Codex の `hooks` の機能を有効にし、そのフックを信頼する必要があります（login が作る口座のフォルダの設定は上の4つの設定だけで、`~/.codex` の設定は、上の「守りの対象外」に書いたホームのフォルダの場合のほかは読まれません）。
 
 ### 複数の口座を使うリスク
@@ -1428,7 +1445,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 - codex-rotator は Codex CLI の**非公式**の補助ツールです。OpenAI とは無関係で、OpenAI が承認・サポートするものではありません。
 - 1台の PC で複数の ChatGPT アカウントを使い分けることが、OpenAI との契約、OpenAI の利用規約、所属組織のポリシーで許されるかは、利用者が確かめ、その責任を負います。
 - 口座のフォルダには、その ChatGPT アカウントの生きた資格情報（`auth.json`）がファイルとして入ります。フォルダは自分だけのもの（`0700`）として作りますが、共有の PC や暗号化されていないディスクでは、保護に注意してください。口座のフォルダを写したり、ほかの人と共有したりしないでください。
-- 口座で起動した Codex には、ふつうは `~/.codex` に置いた設定・遮断・指示書が効きません。ただし、ホームのフォルダで実行したとき、または根がホームのフォルダかそれより上にあるフォルダで実行したときは、ホームのフォルダを信頼していれば、`~/.codex/config.toml` がプロジェクトの設定として効きます（上の「[口座のフォルダで起動したときの守り](#口座のフォルダで起動したときの守り)」）。
+- 口座で起動した Codex には、ふつうは `~/.codex` に置いた設定・遮断が効きません。指示書（`AGENTS.md`）は、login が新しく作った口座のフォルダでは、置いたリンクを通して効くことがあります（Codex がリンクの先を読むかは、codex-rotator では確かめていません）。ただし、ホームのフォルダで実行したとき、または根がホームのフォルダかそれより上にあるフォルダで実行したときは、ホームのフォルダを信頼していれば、`~/.codex/config.toml` がプロジェクトの設定として効きます（上の「[口座のフォルダで起動したときの守り](#口座のフォルダで起動したときの守り)」）。
 - exec は、口座を選ぶために、口座の資格情報で使用量の読取を送ります（`--account` を付けないときは、選べる口座が見つかるまで、設定の並び順に読みます）。
 - 会話の記録は口座のフォルダごとに分かれて残り、ほかの口座のセッションからは見えません。
 - 2つのゲートは、これらを読んで受け入れたうえで、手で `true` にしてください。`enabled` を `false` に戻せば、exec は `disabled` で止まります。
@@ -1465,6 +1482,7 @@ claude-rotator refresh-usage
 claude-rotator prepare-resume [--json] [--refresh]
 claude-rotator accounts
 claude-rotator login [--id <id>] [--name <email>]
+claude-rotator relogin [<id>] [--check] [--force] [--verify-by-email] [--timeout <seconds>]
 claude-rotator login --id <id> --name <email> --json -             (read token JSON from stdin; keeps it out of argv)
 claude-rotator login --id <id> --name <email> --json <token-json>  (token appears in ps output and shell history)
 claude-rotator use-current [--name <email>] [--only]
@@ -1859,7 +1877,7 @@ Once an account is registered, install the proxy.
 
 `claude auth login --claudeai` and `claude-rotator login` do not automatically change the rotator's routing position. They only change or import the Claude Code login. Each API request is routed from its model and `Routing availability`; the `current` account is only the normal starting point.
 
-While installed, gateway authentication takes precedence over `/login`, so `claude auth status` does not identify the rotator's `current` account or model-specific route. Use `/status` in an interactive session to confirm the gateway base URL and credential source. To relink an account, explicitly complete `claude auth login --claudeai`, run `claude-rotator login`, and verify the result with `claude-rotator accounts` or `claude-rotator status`.
+While installed, gateway authentication takes precedence over `/login`, so `claude auth status` does not identify the rotator's `current` account or model-specific route. Use `/status` in an interactive session to confirm the gateway base URL and credential source. To sign in to a registered account again, use `claude-rotator relogin <id>` (see [Signing a registered account in again](#signing-a-registered-account-in-again-relogin)) and verify the result with `claude-rotator accounts` or `claude-rotator status`.
 
 `use-current` is only compatible with a manually operated proxy that has no credential source taking precedence over `/login`. A normal installation rejects it because gateway authentication leaves the saved `/login` unused and therefore not refreshed. Use stored accounts imported with `claude-rotator login` for installed operation. To migrate a legacy `current` entry, run `claude-rotator remove current` first, then `claude auth login --claudeai` and `claude-rotator login`. Its automatic check covers the shell environment and user settings; also inspect Claude Code `/status` and do not use this mode when project, local, or managed settings provide an override.
 
@@ -1985,7 +2003,7 @@ Duplicate prevention:
 
 - `current` is reserved for the live account and cannot be used with `login --id current` or `import-current --id current`.
 - `claude-rotator login` reads `accountUuid` from the profile, and updates the existing account if the same Claude account is already registered.
-- If the current Claude Code login has no refresh token, or cannot be verified against the profile API, `claude-rotator login` stops with an error instead of registering it under a placeholder id such as `account1`. `claude auth status` can report "logged in" even while the API-side OAuth token has expired; in that case, run `claude auth login --claudeai` again and retry.
+- If the current Claude Code login has no refresh token, or cannot be verified against the profile API, `claude-rotator login` stops with an error instead of registering it under a placeholder id such as `account1`. `claude auth status` can report "logged in" even while the API-side OAuth token has expired; for a registered account, sign in again with `claude-rotator relogin <id>`.
 - If an explicit `--id` collides with an existing account's `accountUuid`, the command errors out instead of creating a duplicate. Either reuse the existing id, or run `claude-rotator remove <account>` first to clean it up.
 
 Where credentials are stored:
@@ -2003,6 +2021,25 @@ claude-rotator status
 ```
 
 If the newly added account's 5-hour or 7-day window is already at 100%, it shows as `exhausted` and will not be chosen as an automatic switch target.
+
+#### Signing a registered account in again (relogin)
+
+When a registered account's login has expired, sign it in again with one command. The everyday Claude Code login (`~/.claude.json` and the Keychain item `Claude Code-credentials`) is not touched.
+
+```bash
+claude-rotator relogin                # accounts that need a new login, and the command to run next
+claude-rotator relogin <id>           # sign in to that account again
+claude-rotator relogin <id> --check   # show what would happen (no login, nothing written)
+```
+
+- It runs the official `claude auth login --claudeai` inside a throwaway `CLAUDE_CONFIG_DIR`. A person signs in in the browser.
+- If the browser sign-in was a different account than the registered one, nothing is written (exit code 2).
+- Before saving, it backs `config.json` up into `~/.config/claude-rotator/backups/` and rewrites only the target row. After saving it sends a reload to the resident server and checks that the account works again.
+- Accounts with a temporary problem, or working accounts, are handled only with `--force`.
+- It runs only with a verified Claude Code version. With any other version it stops before a browser is opened.
+- Exit codes: 0 recovered / 1 refused before running / 2 a different account / 3 the settings changed meanwhile / 4 cancelled or timed out / 10 saved and reloaded, recovery not confirmed / 11 saved, reload failed / 12 a change of the everyday login was detected / 13 the write stopped part-way and the state is unknown (run relogin again) / 14 saved, the server needs a restart.
+
+**Note**: do not run `/login` or `claude auth login` in your everyday `claude` to sign a registered account in again; that replaces the everyday login. `claude-rotator login` is for registering a new account for the first time (it warns that the everyday login changes).
 
 #### Using Only the Current Login on This Machine
 
@@ -2098,13 +2135,11 @@ Normally, no new login is required. Use the reason shown by `status` to distingu
 
 - `oauth_refresh_retry`: a temporary local failure before token handoff. It retries after five minutes while other accounts keep working.
 - `oauth_refresh_rate_limit`: the provider rate-limited the refresh. It retries according to `Retry-After`.
-- `oauth_refresh_failed`: the post-handoff result could not be established safely, so that account is parked. Re-register it with:
-  - This `oauth_refresh_failed` also covers the case where **the stored refresh credential itself has expired and the account has to be linked again**. When a usage refresh detects that, the account is no longer left under whatever reason it happened to carry before (a quota wait, for example): it is classified as an expired login. The `status` account card then prints `reason: login expired - run: claude-rotator login --id <id>`, and Routing availability shows `needs login`. Waiting for the quota to recover will not clear it, so run the commands above to log in again. Temporary failures that recover on a retry - a credential lock timeout or a refresh command timeout, for example - are still not put in this category.
+- `oauth_refresh_failed`: the post-handoff result could not be established safely, so that account is parked. Sign it in again with:
+  - This `oauth_refresh_failed` also covers the case where **the stored refresh credential itself has expired and the account has to be linked again**. When a usage refresh detects that, the account is no longer left under whatever reason it happened to carry before (a quota wait, for example): it is classified as an expired login. The `status` account card then prints `reason: login expired - run: claude-rotator relogin <id>`, and Routing availability shows `needs login`. Waiting for the quota to recover will not clear it, so run the commands above to log in again. Temporary failures that recover on a retry - a credential lock timeout or a refresh command timeout, for example - are still not put in this category.
 
 ```bash
-claude auth login --claudeai
-claude-rotator login
-claude-rotator refresh-usage
+claude-rotator relogin <id>
 claude-rotator status
 ```
 
@@ -2214,7 +2249,7 @@ How it behaves:
 - **A request that terminates because no account is usable always goes through this mapping path, regardless of the current account's credential state** (an expired login or a refresh cooldown) — changed in v0.3.0, because through v0.2.2 the credential branch came first and returned **503** without ever calling the mapper, so the `fallbackModel` degradation that keys on 529 never fired. When the mapping applies, the terminal status is **529** (403 when `bothUnusableStatus` is `403`, 429 when `recoveryWaitEnabled` is `true`); when it does not apply (`degradeMapping` disabled, or the ledger is not fully exhausted), it is still 503 as before.
 - The 403 **produced by this feature** is returned only when the Claude side is fully exhausted *and* the GPT side is known to be unusable at the same time. The response body carries the earliest expected recovery time of the two. Independently of this feature, a refused connection, a connect timeout, or an idle timeout against the bridge still returns 403 exactly as before (the `outcome` value tells them apart).
 - **An expired GPT-side login degrades instead of stopping.** When the bridge answers 403 with contract headers and the reason is a signed-out pool (`codex_needs_login`) or unreadable credentials (`codex_credentials_unavailable`), claude-rotator **rewrites it to 529** so Claude Code falls back to the next entry of `fallbackModel` (for example `opus`) and the session keeps working. Stopping when neither side is usable is still governed by `bothUnusableStatus` (default `403`). A 403 without contract headers, and a `codex_no_account_for_model` 403, are forwarded unchanged as before.
-- When a Claude account's own login expires, the `status` account card prints `reason: login expired - run: claude-rotator login --id <id>` and Routing availability shows `needs login` instead of `unknown`.
+- When a Claude account's own login expires, the `status` account card prints `reason: login expired - run: claude-rotator relogin <id>` and Routing availability shows `needs login` instead of `unknown`.
 - The learned GPT-side state lives in memory only and is reset by `POST /internal/reload` (config reload).
 - **What changes only when `recoveryWaitEnabled: true`** (nothing changes with the default `false`):
   - When neither side is usable, the proxy answers **429 `rate_limit_error` with `Retry-After: 30`** instead of stopping with 403. Claude Code neither retries nor falls back on a 403, so it stops right there; on a 429 it keeps retrying on the same model. **An error is still shown, but the session is not terminated.**
@@ -2251,7 +2286,7 @@ How it behaves:
 - **A mapped response carries exactly one reason header, `x-claude-rotator-reason`.** Its vocabulary is just these three values, and the same single header is set on both the 529 and the 403. Responses that were not mapped, and setups without `degradeMapping`, never carry it.
     - `quota_exhausted` — a common or family quota window is used up. **It recovers on its own if you wait.**
     - `credential_cooldown` — a credential refresh is waiting out a cooldown. **It recovers on its own if you wait.**
-    - `credential_login_required` — a login has expired. **It does not recover until a human runs `claude-rotator login`.**
+    - `credential_login_required` — a login has expired. **It does not recover until a human runs `claude-rotator relogin <id>`.**
 - The value is decided by scanning **every registered account**, not just the one currently selected: if any account needs a re-login the header says `credential_login_required`; otherwise, if any account is in a refresh cooldown it says `credential_cooldown`; otherwise `quota_exhausted`. That way the reader can branch on "wait it out" versus "call a human" alone.
 - A request that terminates because no account is usable at all (internal path `mapPath=d`) now also writes one proxy log line, but only when it was mapped; the line ends with `mapPath=d` and `rotatorReason=<one of the three values>` (without a mapping, no line is added, exactly as before).
 - Log `outcome` values split into `forwarded` / `forwarded-mapped` (a 529 rewritten to 403, or an auth-expired 403 rewritten to 529) / `bridge-unreachable` / `bridge-connect-timeout` / `bridge-idle-timeout` / `bridge-stream-error` / `unavailable-accounts-local` (the line written when a request that found no usable account was mapped), and fields such as `degradeReason`, `upstreamStatus`, `gptPoolState`, `claudePoolState`, `mappedFrom` / `mappedTo` are appended at the end of the line only when they have a value (with no values, the line is identical to the current one).
@@ -2358,11 +2393,11 @@ Kinds of alerts:
 - **Requests spreading across accounts** — with `sessionAffinity` `mode` set to `on`, the share of follow-up requests of a session that went to a different account than the previous request reached 2% or more over the last 60 minutes (not judged while there are fewer than 300 follow-up requests; it clears below 1%).
 - **Recovery and reminders** — after a needs-a-new-login, refresh-keeps-failing, or spreading alert, a recovery message is sent once it is fixed. Anything still active after 6 hours is sent again, together, prefixed with `Still unresolved:`.
 
-Alerts that come up within 60 seconds go out as one message. The text is in English. The webhook text carries only the first 3 characters of an account id; the macOS notification carries the whole id and `claude-rotator login --id <id>`. Account names, tokens, and session ids are never included.
+Alerts that come up within 60 seconds go out as one message. The text is in English. The webhook text carries only the first 3 characters of an account id; the macOS notification carries the whole id and `claude-rotator relogin <id>` (with `--force` for an advance expiry notice). Account names, tokens, and session ids are never included.
 
 The login expiry stages that were sent are remembered in `alert-expiry.json` in the configuration folder (readable and writable by the owner only), so a server restart does not send the same stage again. The file holds only account ids, expiry times, and stages. If it is deleted, unreadable, or malformed, it is treated as absent, and the stage the expiry is in at that time may be sent once more. The server keeps running in that case and writes no log line. Without `alerts`, the file is neither read nor written.
 
-The settings are read again when the resident server restarts or on `POST /internal/reload` (which `claude-rotator login` also triggers).
+The settings are read again when the resident server restarts or on `POST /internal/reload` (which `claude-rotator login` and `relogin` also trigger).
 
 **Notes:**
 
@@ -2587,7 +2622,7 @@ usage: codex-rotator login --label <name> --stop <percent> --resume <percent> [-
 - `--label` is 1 to 32 characters of a-z, 0-9, `_` and `-`, starting with a-z or 0-9.
 - The steps (a later step runs only when the earlier one passes):
   1. Check the arguments and the config (the label is not registered yet, the new folder does not overlap `~/.codex` or another account folder, the real `codex` is found, and the credentials of every registered account can be read). If anything fails, no folder is created and no login is started.
-  2. Create a new folder named with a UUID directly under `accountsDir`, and put `config.toml` (the second layer in the guard section below: storing credentials in a file, the `[features]` table that turns off the connector and plugin features, and the `[feedback]` table that turns off feedback uploads) in it.
+  2. Create a new folder named with a UUID directly under `accountsDir`, and put `config.toml` (the second layer in the guard section below: storing credentials in a file, the `[features]` table that turns off the connector and plugin features, and the `[feedback]` table that turns off feedback uploads) in it. If `~/.codex/AGENTS.md` exists as a regular file (or a link to a regular file), also put a relative symbolic link named `AGENTS.md` that points to it in that folder (when it is missing or the link cannot be placed, go on without it).
   3. Launch `codex -c cli_auth_credentials_store="file" login` with that folder as `CODEX_HOME`. Log in as Codex shows you. The credentials are written to `auth.json` in that folder.
   4. Check that the written credentials are not the same account as another registered account, then append one entry to the config.
 - On success it exits with 0 and prints these lines to standard error (when the config was newly created, the first-creation line above comes between the two):
@@ -2878,7 +2913,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 
 #### Guards When Codex Runs in an Account Folder
 
-Codex launched with an account folder as `CODEX_HOME` normally does not read the settings, instructions (`AGENTS.md`), MCP servers, hooks or rules in `~/.codex`. So blocks you placed in `~/.codex` (for example, a setting that turns off some tools of a connector) do not apply either. Depending on the folder where `exec` runs, however, `~/.codex/config.toml` is read as project settings (see the home folder item under "Outside these guards" below). codex-rotator adds the following guards when it launches in an account folder:
+Codex launched with an account folder as `CODEX_HOME` normally does not read the settings, MCP servers, hooks or rules in `~/.codex`. So blocks you placed in `~/.codex` (for example, a setting that turns off some tools of a connector) do not apply either. For instructions (`AGENTS.md`), login puts a link to `~/.codex/AGENTS.md` only in the account folders it newly creates (step 2 of the login flow above). Login does not add or change `AGENTS.md` in existing account folders. Depending on the folder where `exec` runs, however, `~/.codex/config.toml` is read as project settings (see the home folder item under "Outside these guards" below). codex-rotator adds the following guards when it launches in an account folder:
 
 - **First layer (options added to every launch):** `exec` always puts the following, in this order, in front of the `codex` arguments. It does not depend on the contents of the account folder's `config.toml`.
 
@@ -2970,7 +3005,7 @@ Codex launched with an account folder as `CODEX_HOME` normally does not read the
   - codex-rotator does not technically block connectors that connect inside the session after launch. The guards cover only what the check right before launch confirms (`apps` and `plugins` are `false`, and there are no MCP servers). On a real machine, in a session that had passed the check, after the working folder was trusted inside the session and that project's `.codex/config.toml` had settings that turn `apps`, `plugins` and `connectors` to `true`, `/mcp` listed the connector entry (`codex_apps`) as `connected`.
   - Do not trust your home folder (the folder that contains `~/.codex`) in an account session. If you do, the settings, hooks and rules in `~/.codex` may be read as project settings.
   - When the folder where `exec` runs is your home folder itself, or its project root (by default, the folder that has `.git`) is your home folder or a folder above it, the way the Codex CLI looks for project settings reads `~/.codex/config.toml` as project settings. It does not take effect while the home folder is untrusted, but it does once the home folder is trusted (see the previous item). The interactive session with no arguments stops before it opens, by the project folder check above, but the non-interactive `exec` does not run that check. The guard check on every launch stops only MCP servers, `apps` and `plugins`; it does not stop other settings (the model and where requests are sent, the approval policy, the sandbox when `-s` is not given, `notify`, hooks and so on). Run `codex-rotator exec` in a project folder under your home folder that has its own `.git`. If the account folder's `config.toml` has a record that you trusted your home folder, delete it as described above (in v0.5.0, an interactive session with no arguments could be opened from the home folder, so such a record may remain from then).
-- **How to provide instructions:** put the instructions (`AGENTS.md`) you want in account sessions into the account folder yourself. codex-rotator does not read inside `~/.codex` and does not copy from it.
+- **How to provide instructions:** login puts a link named `AGENTS.md` that points to `~/.codex/AGENTS.md` in each account folder it newly creates (step 2 of the login flow above). codex-rotator does not read the content of that file and does not copy it. For existing account folders, or for an account that should use other instructions, put the instructions (`AGENTS.md`) you want into the account folder yourself. Writing to `AGENTS.md` in an account folder that has the link changes `~/.codex/AGENTS.md`, the target of the link. To give an account its own instructions, first delete the link in the account folder, then put a file with the same name there.
 - **Hooks:** if a project relies on hooks as a guard, enable Codex's `hooks` feature in each account folder and trust those hooks (the settings that login creates in the account folder are only the four settings above, and `~/.codex` is not read except in the home folder case under "Outside these guards" above).
 
 #### The risks of using several accounts
@@ -2980,7 +3015,7 @@ Read the following before setting the two gates (`enabled` and `acknowledgedMult
 - codex-rotator is an **unofficial** helper for the Codex CLI. It is not affiliated with, endorsed by, or supported by OpenAI.
 - You are responsible for checking that using several ChatGPT accounts on one machine is allowed by your agreement with OpenAI, the OpenAI terms of use, and your organization's policies.
 - Each account folder holds **live credentials of that ChatGPT account** (`auth.json`) as a file. The folder is created private to you (`0700`), but on shared machines or unencrypted disks, protect it accordingly. Do not copy account folders or share them with anyone.
-- Codex launched with an account normally does not apply the settings, blocks and instructions you placed in `~/.codex`. When it runs in your home folder, or in a folder whose project root is your home folder or a folder above it, and the home folder is trusted, `~/.codex/config.toml` takes effect as project settings (see "[Guards When Codex Runs in an Account Folder](#guards-when-codex-runs-in-an-account-folder)").
+- Codex launched with an account normally does not apply the settings and blocks you placed in `~/.codex`. In account folders that login newly created, the instructions (`AGENTS.md`) may take effect through the link it placed (codex-rotator has not checked whether Codex reads the target of the link). When it runs in your home folder, or in a folder whose project root is your home folder or a folder above it, and the home folder is trusted, `~/.codex/config.toml` takes effect as project settings (see "[Guards When Codex Runs in an Account Folder](#guards-when-codex-runs-in-an-account-folder)").
 - To select an account, `exec` sends usage reads with the account's credentials (without `--account`, it reads accounts in config order until it finds one it can select).
 - Conversation records stay in each account folder separately and are not visible from sessions of other accounts.
 - Set the two gates to `true` by hand only after reading and accepting the above. Setting `enabled` back to `false` makes `exec` stop with `disabled`.
@@ -3017,6 +3052,7 @@ claude-rotator refresh-usage
 claude-rotator prepare-resume [--json] [--refresh]
 claude-rotator accounts
 claude-rotator login [--id <id>] [--name <email>]
+claude-rotator relogin [<id>] [--check] [--force] [--verify-by-email] [--timeout <seconds>]
 claude-rotator login --id <id> --name <email> --json -             (read token JSON from stdin; keeps it out of argv)
 claude-rotator login --id <id> --name <email> --json <token-json>  (token appears in ps output and shell history)
 claude-rotator use-current [--name <email>] [--only]

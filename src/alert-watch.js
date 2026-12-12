@@ -694,7 +694,7 @@ export function createAlertWatch({
     const addRelogin = (list, prefix) => {
       if (list.length === 0) return;
       slack.push(`${prefix}claude-rotator: ${list.length} account(s) need a new login: ${shortLabels(list)}. Run "claude-rotator status" on the Mac.`);
-      for (const id of list) mac.push(`${prefix}Run: claude-rotator login --id ${id}`);
+      for (const id of list) mac.push(`${prefix}Run: claude-rotator relogin ${id}`);
     };
     const addFailing = (list, prefix) => {
       for (const id of list) {
@@ -724,7 +724,8 @@ export function createAlertWatch({
       const what = stage === 4 ? 'login expired' : `login expires within ${STAGE_WORDS[stage]}`;
       slack.push(`claude-rotator: ${what} for ${list.length} account(s): ${shortLabels(list)}. Run "claude-rotator status" on the Mac.`);
       mac.push(`claude-rotator: ${what}: ${fullLabels(list)}.`);
-      for (const id of list) mac.push(`Run: claude-rotator login --id ${id}`);
+      // Before the expiry the account still works, so relogin needs --force.
+      for (const id of list) mac.push(`Run: claude-rotator relogin ${id}${stage === 4 ? '' : ' --force'}`);
       for (const owner of owners) stages.push({ owner, anchor: owner.expiryAnchor, stage });
     }
     if (ids('new', 'dispersion').length > 0) addDispersion('');

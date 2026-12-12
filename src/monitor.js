@@ -249,8 +249,10 @@ function renderUnavailableReason(reason, accountId = null) {
   // has to clear, so the screen says what to run instead of leaking the internal
   // reason type (`oauth_refresh_failed` / `authentication_error`).
   if (isAuthExpiredReason(reason)) {
-    const target = typeof accountId === 'string' && accountId.length > 0 ? ` --id ${accountId}` : '';
-    return `login expired${renderAuthFailureDetail(reason)} - run: claude-rotator login${target}`;
+    // Both tiers this covers (a refresh credential that is certainly gone, and
+    // one that probably is) are signed in again with `relogin <id>`.
+    const target = typeof accountId === 'string' && accountId.length > 0 ? ` ${accountId}` : '';
+    return `login expired${renderAuthFailureDetail(reason)} - run: claude-rotator relogin${target}`;
   }
   if (reason.type === 'quota_exhausted') {
     const reset = reason.resetAt ? `; reset -> ${formatDate(Date.parse(reason.resetAt))}` : '';

@@ -581,7 +581,7 @@ function nativeClaudeKeychainHome(env, userInfoImpl) {
   return resolve(candidate);
 }
 
-async function readLinuxCredentialFile(credentialPath, { openImpl, errorCode }) {
+export async function readLinuxCredentialFile(credentialPath, { openImpl, errorCode }) {
   let handle;
   try {
     handle = await openImpl(
@@ -614,7 +614,7 @@ async function readLinuxCredentialFile(credentialPath, { openImpl, errorCode }) 
   }
 }
 
-async function wipeLinuxCredentialFile(credentialPath, openImpl) {
+export async function wipeLinuxCredentialFile(credentialPath, openImpl) {
   let wipeFailure = null;
   let handle;
   try {
@@ -676,7 +676,7 @@ function commandStdout(result) {
   return result?.stdout ?? '';
 }
 
-function isMissingKeychainItem(error) {
+export function isMissingKeychainItem(error) {
   return error?.code === 44
     || /could not be found|not found|errsecitemnotfound/i.test(error?.stderr || '');
 }
