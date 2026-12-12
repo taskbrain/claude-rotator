@@ -1052,7 +1052,7 @@ usage: codex-rotator login --label <name> --stop <percent> --resume <percent> [-
 - `--label` は英小文字・数字・`_`・`-` の1〜32文字（先頭は英小文字か数字）です。
 - 流れ（前の手順が通らなければ、次の手順へ進みません）
   1. 引数と設定を確かめます（ラベルが未登録か、新しいフォルダが `~/.codex` やほかの口座のフォルダと重ならないか、本物の `codex` が見つかるか、登録済みの口座の資格情報がどれも読めるか）。通らなければ、フォルダを作らず、ログインも始めずに終わります。
-  2. `accountsDir` の直下に、名前が UUID の新しいフォルダを作り、`config.toml`（下の守りの節の第2層。資格情報をファイルに保存する指定、コネクタとプラグインの機能を止める `[features]` の表、フィードバックの送信を止める `[feedback]` の表）を置きます。
+  2. `accountsDir` の直下に、名前が UUID の新しいフォルダを作り、`config.toml`（下の守りの節の第2層。資格情報をファイルに保存する指定、コネクタとプラグインの機能を止める `[features]` の表、フィードバックの送信を止める `[feedback]` の表）を置きます。`~/.codex/AGENTS.md` が普通のファイル（または普通のファイルへのリンク）としてあれば、そのフォルダに `AGENTS.md` の名前で、それを指す相対のシンボリックリンクも置きます（無いとき・置けないときは置かずに進みます）。
   3. そのフォルダを `CODEX_HOME` にして `codex -c cli_auth_credentials_store="file" login` を起動します。Codex の画面のとおりにログインしてください。資格情報は、そのフォルダの `auth.json` に書かれます。
   4. 書かれた資格情報が、登録済みのほかの口座と同じアカウントでないことを確かめてから、設定に1件追記します。
 - 成功すると 0 で終わり、次の行を標準エラーに出します（設定を新しく作ったときは、2行の間に上の初回の作成の1行が入ります）。
@@ -1343,7 +1343,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 
 ### 口座のフォルダで起動したときの守り
 
-口座のフォルダを `CODEX_HOME` にして起動した Codex は、ふつうは `~/.codex` の設定・指示書（`AGENTS.md`）・MCP サーバ・フック・規則を読みません。そのため、`~/.codex` に置いた遮断（たとえば、コネクタの一部の道具を切る設定）も効きません。ただし、exec を実行したフォルダによっては、`~/.codex/config.toml` がプロジェクトの設定として読まれます（下の「守りの対象外」の、ホームのフォルダの項）。codex-rotator は、口座のフォルダで起動するときに次の守りを付けます。
+口座のフォルダを `CODEX_HOME` にして起動した Codex は、ふつうは `~/.codex` の設定・MCP サーバ・フック・規則を読みません。そのため、`~/.codex` に置いた遮断（たとえば、コネクタの一部の道具を切る設定）も効きません。指示書（`AGENTS.md`）は、login が新しく作る口座のフォルダにだけ `~/.codex/AGENTS.md` を指すリンクを置きます（上の login の流れの 2.）。login は、既にある口座のフォルダの `AGENTS.md` を足さず、変えません。ただし、exec を実行したフォルダによっては、`~/.codex/config.toml` がプロジェクトの設定として読まれます（下の「守りの対象外」の、ホームのフォルダの項）。codex-rotator は、口座のフォルダで起動するときに次の守りを付けます。
 
 - **第1層（起動のたびに付ける指定）**：exec は、`codex` の引数の先頭に、必ず次をこの順で付けます。口座のフォルダの `config.toml` の中身に依りません。
 
@@ -1435,7 +1435,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
   - 起動の後にセッションの中でつながるコネクタを、codex-rotator は技術的に塞いでいません。守りは、起動の直前の点検が確かめる範囲（`apps` と `plugins` が `false`、MCP サーバが0件）に限ります。実機では、点検を通って起動したセッションで、対話の中で作業フォルダを信頼した後、そのプロジェクトの `.codex/config.toml` に `apps`・`plugins`・`connectors` を `true` にする設定があったとき、`/mcp` の一覧にコネクタ（`codex_apps`）が `connected` と出たのを見ています。
   - ホームのフォルダ（`~/.codex` を含むフォルダ）を、口座のセッションで信頼しないでください。信頼すると、`~/.codex` の設定・フック・規則が、プロジェクトの設定として読まれうるためです。
   - exec を実行したフォルダがホームのフォルダそのもののとき、または根（既定は `.git` のあるフォルダ）がホームのフォルダかそれより上にあるときは、Codex CLI の設定の探し方では、`~/.codex/config.toml` がプロジェクトの設定として読まれます。ホームのフォルダを信頼していなければ効きませんが、信頼していれば効きます（前の項）。引数の無い対話は、上の設定のフォルダの点検で、開く前に止まりますが、非対話の exec はこの点検をしません。起動ごとの点検が止めるのは MCP サーバと `apps`・`plugins` だけで、ほかの設定（モデルと送り先、承認の方針、`-s` を付けないときのサンドボックス、`notify`、フックなど）は止めません。`codex-rotator exec` は、ホームのフォルダの下にある、`.git` を持つプロジェクトのフォルダで実行してください。ホームのフォルダを信頼した記録が口座のフォルダの `config.toml` にあれば、上の手順で消してください（v0.5.0 ではホームのフォルダから引数の無い対話を開けたので、そのときの記録が残っていることがあります）。
-- **指示書を置く手順**：口座のセッションで使いたい指示書（`AGENTS.md`）は、口座のフォルダに自分で置いてください。codex-rotator は `~/.codex` の中を読まず、写しもしません。
+- **指示書を置く手順**：login が新しく作る口座のフォルダには、`~/.codex/AGENTS.md` を指すリンクを `AGENTS.md` の名前で置きます（上の login の流れの 2.）。codex-rotator は元の中身を読まず、写しもしません。既にある口座のフォルダや、別の指示書を使いたい口座では、使いたい指示書（`AGENTS.md`）を口座のフォルダに自分で置いてください。リンクのある口座のフォルダの `AGENTS.md` へ書き込むと、リンクの先の `~/.codex/AGENTS.md` が変わります。口座専用の指示書にするときは、先に口座のフォルダのリンクを消してから、同じ名前のファイルを置いてください。
 - **フック**：プロジェクトのフックで守りを掛けているときは、口座のフォルダごとに Codex の `hooks` の機能を有効にし、そのフックを信頼する必要があります（login が作る口座のフォルダの設定は上の4つの設定だけで、`~/.codex` の設定は、上の「守りの対象外」に書いたホームのフォルダの場合のほかは読まれません）。
 
 ### 複数の口座を使うリスク
@@ -1445,7 +1445,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 - codex-rotator は Codex CLI の**非公式**の補助ツールです。OpenAI とは無関係で、OpenAI が承認・サポートするものではありません。
 - 1台の PC で複数の ChatGPT アカウントを使い分けることが、OpenAI との契約、OpenAI の利用規約、所属組織のポリシーで許されるかは、利用者が確かめ、その責任を負います。
 - 口座のフォルダには、その ChatGPT アカウントの生きた資格情報（`auth.json`）がファイルとして入ります。フォルダは自分だけのもの（`0700`）として作りますが、共有の PC や暗号化されていないディスクでは、保護に注意してください。口座のフォルダを写したり、ほかの人と共有したりしないでください。
-- 口座で起動した Codex には、ふつうは `~/.codex` に置いた設定・遮断・指示書が効きません。ただし、ホームのフォルダで実行したとき、または根がホームのフォルダかそれより上にあるフォルダで実行したときは、ホームのフォルダを信頼していれば、`~/.codex/config.toml` がプロジェクトの設定として効きます（上の「[口座のフォルダで起動したときの守り](#口座のフォルダで起動したときの守り)」）。
+- 口座で起動した Codex には、ふつうは `~/.codex` に置いた設定・遮断が効きません。指示書（`AGENTS.md`）は、login が新しく作った口座のフォルダでは、置いたリンクを通して効くことがあります（Codex がリンクの先を読むかは、codex-rotator では確かめていません）。ただし、ホームのフォルダで実行したとき、または根がホームのフォルダかそれより上にあるフォルダで実行したときは、ホームのフォルダを信頼していれば、`~/.codex/config.toml` がプロジェクトの設定として効きます（上の「[口座のフォルダで起動したときの守り](#口座のフォルダで起動したときの守り)」）。
 - exec は、口座を選ぶために、口座の資格情報で使用量の読取を送ります（`--account` を付けないときは、選べる口座が見つかるまで、設定の並び順に読みます）。
 - 会話の記録は口座のフォルダごとに分かれて残り、ほかの口座のセッションからは見えません。
 - 2つのゲートは、これらを読んで受け入れたうえで、手で `true` にしてください。`enabled` を `false` に戻せば、exec は `disabled` で止まります。
@@ -2622,7 +2622,7 @@ usage: codex-rotator login --label <name> --stop <percent> --resume <percent> [-
 - `--label` is 1 to 32 characters of a-z, 0-9, `_` and `-`, starting with a-z or 0-9.
 - The steps (a later step runs only when the earlier one passes):
   1. Check the arguments and the config (the label is not registered yet, the new folder does not overlap `~/.codex` or another account folder, the real `codex` is found, and the credentials of every registered account can be read). If anything fails, no folder is created and no login is started.
-  2. Create a new folder named with a UUID directly under `accountsDir`, and put `config.toml` (the second layer in the guard section below: storing credentials in a file, the `[features]` table that turns off the connector and plugin features, and the `[feedback]` table that turns off feedback uploads) in it.
+  2. Create a new folder named with a UUID directly under `accountsDir`, and put `config.toml` (the second layer in the guard section below: storing credentials in a file, the `[features]` table that turns off the connector and plugin features, and the `[feedback]` table that turns off feedback uploads) in it. If `~/.codex/AGENTS.md` exists as a regular file (or a link to a regular file), also put a relative symbolic link named `AGENTS.md` that points to it in that folder (when it is missing or the link cannot be placed, go on without it).
   3. Launch `codex -c cli_auth_credentials_store="file" login` with that folder as `CODEX_HOME`. Log in as Codex shows you. The credentials are written to `auth.json` in that folder.
   4. Check that the written credentials are not the same account as another registered account, then append one entry to the config.
 - On success it exits with 0 and prints these lines to standard error (when the config was newly created, the first-creation line above comes between the two):
@@ -2913,7 +2913,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 
 #### Guards When Codex Runs in an Account Folder
 
-Codex launched with an account folder as `CODEX_HOME` normally does not read the settings, instructions (`AGENTS.md`), MCP servers, hooks or rules in `~/.codex`. So blocks you placed in `~/.codex` (for example, a setting that turns off some tools of a connector) do not apply either. Depending on the folder where `exec` runs, however, `~/.codex/config.toml` is read as project settings (see the home folder item under "Outside these guards" below). codex-rotator adds the following guards when it launches in an account folder:
+Codex launched with an account folder as `CODEX_HOME` normally does not read the settings, MCP servers, hooks or rules in `~/.codex`. So blocks you placed in `~/.codex` (for example, a setting that turns off some tools of a connector) do not apply either. For instructions (`AGENTS.md`), login puts a link to `~/.codex/AGENTS.md` only in the account folders it newly creates (step 2 of the login flow above). Login does not add or change `AGENTS.md` in existing account folders. Depending on the folder where `exec` runs, however, `~/.codex/config.toml` is read as project settings (see the home folder item under "Outside these guards" below). codex-rotator adds the following guards when it launches in an account folder:
 
 - **First layer (options added to every launch):** `exec` always puts the following, in this order, in front of the `codex` arguments. It does not depend on the contents of the account folder's `config.toml`.
 
@@ -3005,7 +3005,7 @@ Codex launched with an account folder as `CODEX_HOME` normally does not read the
   - codex-rotator does not technically block connectors that connect inside the session after launch. The guards cover only what the check right before launch confirms (`apps` and `plugins` are `false`, and there are no MCP servers). On a real machine, in a session that had passed the check, after the working folder was trusted inside the session and that project's `.codex/config.toml` had settings that turn `apps`, `plugins` and `connectors` to `true`, `/mcp` listed the connector entry (`codex_apps`) as `connected`.
   - Do not trust your home folder (the folder that contains `~/.codex`) in an account session. If you do, the settings, hooks and rules in `~/.codex` may be read as project settings.
   - When the folder where `exec` runs is your home folder itself, or its project root (by default, the folder that has `.git`) is your home folder or a folder above it, the way the Codex CLI looks for project settings reads `~/.codex/config.toml` as project settings. It does not take effect while the home folder is untrusted, but it does once the home folder is trusted (see the previous item). The interactive session with no arguments stops before it opens, by the project folder check above, but the non-interactive `exec` does not run that check. The guard check on every launch stops only MCP servers, `apps` and `plugins`; it does not stop other settings (the model and where requests are sent, the approval policy, the sandbox when `-s` is not given, `notify`, hooks and so on). Run `codex-rotator exec` in a project folder under your home folder that has its own `.git`. If the account folder's `config.toml` has a record that you trusted your home folder, delete it as described above (in v0.5.0, an interactive session with no arguments could be opened from the home folder, so such a record may remain from then).
-- **How to provide instructions:** put the instructions (`AGENTS.md`) you want in account sessions into the account folder yourself. codex-rotator does not read inside `~/.codex` and does not copy from it.
+- **How to provide instructions:** login puts a link named `AGENTS.md` that points to `~/.codex/AGENTS.md` in each account folder it newly creates (step 2 of the login flow above). codex-rotator does not read the content of that file and does not copy it. For existing account folders, or for an account that should use other instructions, put the instructions (`AGENTS.md`) you want into the account folder yourself. Writing to `AGENTS.md` in an account folder that has the link changes `~/.codex/AGENTS.md`, the target of the link. To give an account its own instructions, first delete the link in the account folder, then put a file with the same name there.
 - **Hooks:** if a project relies on hooks as a guard, enable Codex's `hooks` feature in each account folder and trust those hooks (the settings that login creates in the account folder are only the four settings above, and `~/.codex` is not read except in the home folder case under "Outside these guards" above).
 
 #### The risks of using several accounts
@@ -3015,7 +3015,7 @@ Read the following before setting the two gates (`enabled` and `acknowledgedMult
 - codex-rotator is an **unofficial** helper for the Codex CLI. It is not affiliated with, endorsed by, or supported by OpenAI.
 - You are responsible for checking that using several ChatGPT accounts on one machine is allowed by your agreement with OpenAI, the OpenAI terms of use, and your organization's policies.
 - Each account folder holds **live credentials of that ChatGPT account** (`auth.json`) as a file. The folder is created private to you (`0700`), but on shared machines or unencrypted disks, protect it accordingly. Do not copy account folders or share them with anyone.
-- Codex launched with an account normally does not apply the settings, blocks and instructions you placed in `~/.codex`. When it runs in your home folder, or in a folder whose project root is your home folder or a folder above it, and the home folder is trusted, `~/.codex/config.toml` takes effect as project settings (see "[Guards When Codex Runs in an Account Folder](#guards-when-codex-runs-in-an-account-folder)").
+- Codex launched with an account normally does not apply the settings and blocks you placed in `~/.codex`. In account folders that login newly created, the instructions (`AGENTS.md`) may take effect through the link it placed (codex-rotator has not checked whether Codex reads the target of the link). When it runs in your home folder, or in a folder whose project root is your home folder or a folder above it, and the home folder is trusted, `~/.codex/config.toml` takes effect as project settings (see "[Guards When Codex Runs in an Account Folder](#guards-when-codex-runs-in-an-account-folder)").
 - To select an account, `exec` sends usage reads with the account's credentials (without `--account`, it reads accounts in config order until it finds one it can select).
 - Conversation records stay in each account folder separately and are not visible from sessions of other accounts.
 - Set the two gates to `true` by hand only after reading and accepting the above. Setting `enabled` back to `false` makes `exec` stop with `disabled`.
