@@ -555,6 +555,20 @@ describe('relogin <id>: refusals write nothing', () => {
     await assert.rejects(lstat(t.reloginDir), { code: 'ENOENT' });
   });
 
+  it('does not accept a pre-release build such as 2.1.345-beta.1 as the verified version 2.1.345', async () => {
+    for (const reported of ['2.1.345-beta.1 (Claude Code)\n', '2.1.345+build (Claude Code)\n']) {
+      const t = await setup();
+      t.deps.verifiedVersions = VERIFIED_CLAUDE_CODE_VERSIONS;
+      t.deps.claudeVersion = async () => reported;
+      const before = await t.configBytes();
+      assert.equal(await t.run(['acct_a']), RELOGIN_EXIT.REFUSED, reported);
+      await assertNothingWritten(t, before);
+      assert.match(t.errors(), /not a version verified for relogin/);
+      assert.equal(t.fake.spawned.length, 0);
+      await assert.rejects(lstat(t.reloginDir), { code: 'ENOENT' });
+    }
+  });
+
   it('uses a verified version from the native installer folder before PATH', async () => {
     const t = await setup({ verifiedVersions: [{ version: '2.1.340', prefillEmail: false }] });
     const versioned = join(t.home, '.local', 'share', 'claude', 'versions', '2.1.340');
