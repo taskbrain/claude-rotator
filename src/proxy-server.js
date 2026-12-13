@@ -680,6 +680,9 @@ export function createProxyServer({
       const status = accountManager.getStatus();
       const accounts = Object.fromEntries((status.accounts || []).map(({ id, name, status, quota }) => [id, {
         name: typeof name === 'string' && name.includes('@') ? null : name ?? null,
+        // 表示名の最初の `@` より前（`@` が無ければ表示名そのまま）。空になるときと
+        // 表示名が文字列でないときは null。
+        label: typeof name === 'string' ? name.split('@', 1)[0] || null : null,
         status: status ?? null,
         quota: quota == null ? null : {
           unified7d: quota.unified7d ?? null,

@@ -159,14 +159,14 @@ it('writes only the display fields for sessions and accounts', async t => {
     currentAccount: 'acct-a',
     accounts: {
       'acct-a': {
-        name: 'A', status: 'active',
+        name: 'A', label: 'A', status: 'active',
         quota: {
           unified7d: 0.38, unified7dReset: resetAt,
           weeklyScoped: [{ key: 'fable', utilization: 0.12, resetAt }, { key: 'opus', utilization: null, resetAt: null }],
         },
       },
-      'acct-b': { name: null, status: null, quota: { unified7d: null, unified7dReset: null, weeklyScoped: [] } },
-      'acct-c': { name: null, status: null, quota: null },
+      'acct-b': { name: null, label: null, status: null, quota: { unified7d: null, unified7dReset: null, weeklyScoped: [] } },
+      'acct-c': { name: null, label: null, status: null, quota: null },
     },
     sessions: { [SID]: { a: 'acct-a', f: { fable: 'acct-b' } } },
   });
@@ -200,6 +200,36 @@ it('omits display names containing an at sign from the serialized view', async t
   assert.equal(writes[0].accounts['acct-a'].name, null);
   assert.equal(writes[0].accounts['acct-b'].name, 'B');
   assert.doesNotMatch(JSON.stringify(writes[0]), /@/);
+});
+
+it('writes the part of the display name before the first at sign as the label', async t => {
+  mockTime(t);
+  const root = await tempDir(t);
+  const writes = [];
+  const { accountManager } = setup(t, {
+    settings: { mode: 'on', viewFile: join(root, 'view.json') },
+    sessionViewWriter: async (_path, value) => { writes.push(value); },
+  });
+  // getStatus() fills an empty name with the account ID, so stub it to reach the empty case.
+  t.mock.method(accountManager, 'getStatus', () => ({
+    accounts: [
+      { id: 'acct-a', name: 'someone@example.invalid', status: 'active' },
+      { id: 'acct-b', name: 'B', status: 'active' },
+      { id: 'acct-c', name: '@example.invalid', status: 'active' },
+      { id: 'acct-d', name: '', status: 'active' },
+    ],
+    currentAccount: 'acct-b',
+  }));
+
+  await setImmediate();
+  t.mock.timers.tick(3_000);
+  assert.equal(writes.length, 1);
+  const { accounts } = writes[0];
+  assert.deepEqual(Object.keys(accounts['acct-a']), ['name', 'label', 'status', 'quota']);
+  assert.deepEqual([accounts['acct-a'].name, accounts['acct-a'].label], [null, 'someone']);
+  assert.deepEqual([accounts['acct-b'].name, accounts['acct-b'].label], ['B', 'B']);
+  assert.equal(accounts['acct-c'].label, null);
+  assert.equal(accounts['acct-d'].label, null);
 });
 
 it('matches the account ids returned by the session endpoint with and without a family', async t => {
