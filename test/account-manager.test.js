@@ -7,6 +7,7 @@ import {
   familyQuotaExhaustedOnly,
   isCommonQuotaExhausted,
   requiresRelogin,
+  LOGIN_EXPIRY_SOON_MS,
 } from '../src/account-manager.js';
 import { parseRateLimitHeaders } from '../src/quota.js';
 
@@ -4181,7 +4182,7 @@ describe('login expiry on the status rows', () => {
   it('shows a reported expiry as an ISO time', () => {
     const manager = oauthOnly();
     manager.noteLoginExpiry('acct', 2000000000000);
-    assert.deepEqual(expiryOf(manager), { state: 'known', at: '2033-05-18T03:33:20.000Z' });
+    assert.deepEqual(expiryOf(manager), { state: 'known', at: '2033-05-18T03:33:20.000Z', daysLeft: 3472, expiringSoon: false });
   });
 
   it('says "none" for a refresh without an expiry, and keeps a known expiry over values it cannot use', () => {
@@ -4189,10 +4190,10 @@ describe('login expiry on the status rows', () => {
     manager.noteLoginExpiry('acct', null);
     assert.deepEqual(expiryOf(manager), { state: 'none', at: null });
     manager.noteLoginExpiry('acct', 2000000000000);
-    assert.deepEqual(expiryOf(manager), { state: 'known', at: '2033-05-18T03:33:20.000Z' });
+    assert.deepEqual(expiryOf(manager), { state: 'known', at: '2033-05-18T03:33:20.000Z', daysLeft: 3472, expiringSoon: false });
     for (const value of [null, NaN, 0, -5, Infinity, '2000000000000', 9e15, 8640000000000001]) {
       manager.noteLoginExpiry('acct', value);
-      assert.deepEqual(expiryOf(manager), { state: 'known', at: '2033-05-18T03:33:20.000Z' }, String(value));
+      assert.deepEqual(expiryOf(manager), { state: 'known', at: '2033-05-18T03:33:20.000Z', daysLeft: 3472, expiringSoon: false }, String(value));
     }
   });
 
@@ -4205,7 +4206,7 @@ describe('login expiry on the status rows', () => {
     const same = oauthOnly({ credentialRevision: 'rev-1' });
     same.noteLoginExpiry('acct', 2000000000000);
     same.replaceAccounts([{ id: 'acct', name: 'one', type: 'oauth', credentialRevision: 'rev-1' }]);
-    assert.deepEqual(expiryOf(same), { state: 'known', at: '2033-05-18T03:33:20.000Z' });
+    assert.deepEqual(expiryOf(same), { state: 'known', at: '2033-05-18T03:33:20.000Z', daysLeft: 3472, expiringSoon: false });
   });
 
   it('is not saved in the runtime state', () => {
@@ -4220,7 +4221,30 @@ describe('login expiry on the status rows', () => {
     assert.doesNotThrow(() => manager.noteLoginExpiry('acct_missing', 2000000000000));
     assert.equal(JSON.stringify(manager.getStatus()), before);
     manager.noteLoginExpiry('acct', 8640000000000000);
-    assert.deepEqual(expiryOf(manager), { state: 'known', at: '+275760-09-13T00:00:00.000Z' });
+    assert.deepEqual(expiryOf(manager), { state: 'known', at: '+275760-09-13T00:00:00.000Z', daysLeft: 99980324, expiringSoon: false });
+  });
+
+  it('gives the whole days left and marks an expiry within 7 days, or passed, as expiring soon', () => {
+    const DAY = 24 * 60 * 60_000;
+    const now = 1_700_000_000_000;
+    assert.equal(LOGIN_EXPIRY_SOON_MS, 7 * DAY);
+    const cases = [
+      [now + 30 * DAY, 30, false],
+      [now + 7 * DAY + 1, 7, false],
+      [now + 7 * DAY, 7, true],
+      [now + 2.5 * DAY, 2, true],
+      [now + 1, 0, true],
+      [now - 1, -1, true],
+      [now - 3 * DAY, -3, true],
+    ];
+    for (const [at, daysLeft, expiringSoon] of cases) {
+      const manager = oauthOnly();
+      manager.noteLoginExpiry('acct', at);
+      assert.deepEqual(expiryOf(manager), {
+        state: 'known', at: new Date(at).toISOString(), daysLeft, expiringSoon,
+      }, String(at - now));
+    }
+    assert.deepEqual(expiryOf(oauthOnly()), { state: 'unknown', at: null });
   });
 
   it('comes last on the row, after the keys the row already had', () => {
