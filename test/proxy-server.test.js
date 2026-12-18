@@ -16121,6 +16121,9 @@ describe('alert watch wiring', () => {
     ...(refreshTokenExpiresAt === undefined ? {} : { refreshTokenExpiresAt }),
   });
 
+  // 残り日数と近さの印は時刻で変わるので、期限の時刻だけを比べるときに外す。
+  const expiryWithoutDays = ({ daysLeft, expiringSoon, ...rest }) => rest;
+
   it('the status row and the watch get the same expiry number from the refresh hooks', async () => {
     const cases = [
       {
@@ -16165,7 +16168,16 @@ describe('alert watch wiring', () => {
       });
 
       assert.equal((await ask()).status, 200, label);
-      assert.deepEqual(JSON.parse((await status()).bodyText).accounts[0].loginExpiry, loginExpiry, label);
+      const { daysLeft, expiringSoon, ...shown } = JSON.parse((await status()).bodyText).accounts[0].loginExpiry;
+      assert.deepEqual(shown, loginExpiry, label);
+      if (loginExpiry.state === 'known') {
+        // 台帳の時計は試験の仕掛けの時計なので、日数は整数で遠い先（7日より後）であることだけを見る。
+        assert.ok(Number.isInteger(daysLeft) && daysLeft > 7, label);
+        assert.equal(expiringSoon, false, label);
+      } else {
+        assert.equal(daysLeft, undefined, label);
+        assert.equal(expiringSoon, undefined, label);
+      }
       const refreshCalls = calls.filter(call => call.name.startsWith('noteRefresh'));
       assert.deepEqual(refreshCalls.map(call => call.args.at(-1).refreshCredentialExpiresAt), [watched], label);
     }
@@ -16180,11 +16192,11 @@ describe('alert watch wiring', () => {
     accountManager.switchTo('acct_b');
     assert.equal((await ask()).status, 200);
     const known = { state: 'known', at: '2036-07-18T13:20:00.000Z' };
-    assert.deepEqual(JSON.parse((await status()).bodyText).accounts.map(row => row.loginExpiry), [known, known]);
+    assert.deepEqual(JSON.parse((await status()).bodyText).accounts.map(row => expiryWithoutDays(row.loginExpiry)), [known, known]);
 
     holder.accounts = ledgerRows('rev-1').map(row => (row.id === 'acct_a' ? { ...row, credentialRevision: 'acct_a-rev-2' } : row));
     assert.equal((await reload()).status, 200);
-    assert.deepEqual(JSON.parse((await status()).bodyText).accounts.map(row => row.loginExpiry), [
+    assert.deepEqual(JSON.parse((await status()).bodyText).accounts.map(row => expiryWithoutDays(row.loginExpiry)), [
       { state: 'unknown', at: null },
       known,
     ]);
@@ -16197,7 +16209,7 @@ describe('alert watch wiring', () => {
       secretFor: nearlyExpiredSecret(2_000_000_000_000),
     });
     assert.equal((await ask()).status, 200);
-    assert.deepEqual(JSON.parse((await status()).bodyText).accounts[0].loginExpiry,
+    assert.deepEqual(expiryWithoutDays(JSON.parse((await status()).bodyText).accounts[0].loginExpiry),
       { state: 'known', at: '2033-05-18T03:33:20.000Z' });
   });
 

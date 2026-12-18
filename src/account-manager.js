@@ -1066,7 +1066,7 @@ export class AccountManager {
             ? new Date(account.rateLimitedUntil).toISOString()
             : null,
           unavailableReason: this.unavailableReason(account),
-          ...(account.loginExpiryTracked ? { loginExpiry: loginExpiryOf(account) } : {}),
+          ...(account.loginExpiryTracked ? { loginExpiry: loginExpiryOf(account, this.now()) } : {}),
         };
       }),
       events: this.events.slice(0, EVENT_HISTORY_LIMIT),
@@ -2072,6 +2072,10 @@ export class AccountManager {
   }
 }
 
+const LOGIN_EXPIRY_DAY_MS = 24 * 60 * 60_000;
+/** A known login expiry this close (or already passed) is `expiringSoon` on the status row. */
+export const LOGIN_EXPIRY_SOON_MS = 7 * LOGIN_EXPIRY_DAY_MS;
+
 // The login expiry is shown only for accounts the rotator refreshes itself: not
 // for API keys, nor for the accounts that read Claude Code's current login.
 function tracksLoginExpiry(account) {
@@ -2081,9 +2085,19 @@ function tracksLoginExpiry(account) {
 }
 
 // `known` with the time, `none` when a refresh reported no expiry, `unknown`
-// before the first refresh (after a start or a new login).
-function loginExpiryOf(account) {
-  if (account.loginExpiresAt != null) return { state: 'known', at: new Date(account.loginExpiresAt).toISOString() };
+// before the first refresh (after a start or a new login). A known expiry also
+// carries `daysLeft` (whole days left, rounded down: 0 on the last day, negative
+// once it has passed) and `expiringSoon` (within LOGIN_EXPIRY_SOON_MS, or passed).
+function loginExpiryOf(account, now) {
+  if (account.loginExpiresAt != null) {
+    const left = account.loginExpiresAt - now;
+    return {
+      state: 'known',
+      at: new Date(account.loginExpiresAt).toISOString(),
+      daysLeft: Math.floor(left / LOGIN_EXPIRY_DAY_MS),
+      expiringSoon: left <= LOGIN_EXPIRY_SOON_MS,
+    };
+  }
   return { state: account.loginExpirySeen ? 'none' : 'unknown', at: null };
 }
 
