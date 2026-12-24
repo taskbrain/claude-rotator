@@ -30,7 +30,8 @@
 //           permissions.<名>.filesystem の4つ。名は claude-ro-<16進8桁> か claude-ws-<16進8桁>）は、-s の
 //           代わりに、組込みの権限（:read-only か :workspace）を名指しのファイルの "deny" だけで狭めるもの。
 //           4つがそろい、名が同じときだけ通し、-s とも上の組とも一緒に置けない。"deny" の path は、広げる
-//           ことが無いので、字の形だけを見て、在るか・どこを指すかは照らさない。
+//           ことが無いので、字の形だけを見て、在るか・どこを指すかは照らさない。名が claude-ws の組が
+//           あるときは、書ける所を変える設定の点検（下）も行う。
 //       型2 引数の無い対話（exec と shim）: 語が1つも無い並び。
 //       型3 版の表示（exec だけ）: `--version` の1語。shim は口座を選ばずに素通しにする。
 //     型を足す・変えるときは、要る呼出し元と理由を書いて、レビューを通してから変える。
@@ -40,6 +41,11 @@
 //     フォルダの config.toml に、[feedback] の表の `enabled = false` が決まった形で1つだけあるかを字で照らす。
 //     無い・読めない・ほかの書き方で feedback を定義しているときは `feedback` で止める。第1層の -c は
 //     exec を通る起動にしか付かないので、第2層の値が口座のフォルダに在ることを、起動の前に確かめるため。
+//   - 書ける所を変える設定の点検（起動ごとの点検より前。codex を起動しない）: 拒むだけの権限の組で名が claude-ws
+//     のときだけ、Codex が読む設定の層のファイル（口座の config.toml・システムと管理の層・作業フォルダから根までの
+//     .codex/config.toml）に `sandbox_workspace_write` の字が在れば `workspace-config` で止める。この設定は
+//     `-s workspace-write` の書ける所を変えるが、組込みの :workspace には効かないので、一時の置き場を外す設定が
+//     在ると、組のほうが広く書けてしまうため。
 //   - 起動ごとの点検（Codex CLI の更新で遮断が黙って外れないように）: codex を起動する直前に毎回、
 //     選んだ口座のフォルダを CODEX_HOME にし、子と同じ作業フォルダ（exec 自身の作業フォルダの実パス）
 //     で、第1層の後ろに型1の -c の値を同じ順で付けた `features list` と `mcp list --json` を、本物の
@@ -47,7 +53,7 @@
 //     画面の操作に関わる機能が（行が在れば）どれも false で、MCP サーバが0件のときだけ通す。通らなければ
 //     codex を起動せず、標準エラーに `guard unverified (<理由>)` の
 //     1行を出す（値は出さない）。
-//   - 型2 の設定のフォルダの点検（上の2つの点検より前。codex を起動しない）: 型2（引数の無い対話）でだけ、
+//   - 型2 の設定のフォルダの点検（フィードバックの設定の点検の後、起動ごとの点検より前。codex を起動しない）: 型2（引数の無い対話）でだけ、
 //     作業フォルダの実パスから、Codex と同じ決め方で求めた根までの各フォルダに `.codex` が在るか（種類を
 //     問わず、有無だけ。中身は読まない）を見る。作業フォルダが git の linked worktree のときは、本体の側の
 //     同じ位置の `.codex` も見る。1つでも在れば `project-config` で止める（信頼済みのフォルダでも止める）。
@@ -179,8 +185,8 @@ const DENY_ONLY_PATH = /"(\/[^"]*)" = "deny"/g;
  *     組込みの名を指せない）。組・8桁の一致・-s を置かないこと・名指しのフォルダの確かめは、照合の側で行う。
  *   - sandbox_mode・default_permissions・permissions.<名>.extends・permissions.<名>.filesystem: 同じ種類のほかの
  *     ツールが、-s と同じ書ける所のまま名指しのファイルだけを読ませないジョブで、4つの組で渡す（名は
- *     claude-ro-<16進8桁> か claude-ws-<16進8桁>）。sandbox_mode は、書く形でも "read-only" だけ（権限の組を
- *     知らない版の Codex CLI では、これが効いて狭い側に倒れる）。組・名の一致・-s を置かないことは、照合の側で見る。
+ *     claude-ro-<16進8桁> か claude-ws-<16進8桁>）。sandbox_mode は、書く形でも "read-only" だけ（権限の組が
+ *     効かないときに、書込みが広い側へ倒れないように。そのとき、名指しのファイルの読取は止まらない）。組・名の一致・-s を置かないことは、照合の側で見る。
  * default_permissions の pattern の捕まえる組は、1つ目が cjob-ro の16進8桁、2つ目が拒むだけの権限の組の名。
  */
 const PROFILE_KEY = 'default_permissions';
@@ -652,6 +658,7 @@ export const GUARD_UNVERIFIED = Object.freeze({
   projectConfig: 'project-config', // 型2：作業フォルダから根まで（linked worktree では本体の側の同じ位置も）に .codex が在る
   projectRoot: 'project-root', // 型2：根を Codex と同じに決められない、または決め方がずれうる
   feedback: 'feedback', // 口座の config.toml に、フィードバックの送信を止める設定が決まった形で無い
+  workspaceConfig: 'workspace-config', // claude-ws の組：書ける所を変える設定が在る、または無いと確かめられない
 });
 
 /** 点検が通らなかった結果の種類（拒否の結果の種類と見分けるため）。 */
@@ -1155,6 +1162,22 @@ function managedPreferencesPresent(fsImpl, dir) {
   return names.some(name => present(fsImpl, 'lstat', join(dir, String(name), MANAGED_PREFERENCES_FILE)));
 }
 
+// 作業フォルダから、Codex と同じ決め方で求めた根までのフォルダ（作業フォルダが先）。根を決められないとき、
+// または決め方がずれうるときは投げる。
+function projectFolders(fsImpl, { cwd, codexHome, paths }) {
+  const accountConfig = readSmallText(fsImpl, join(codexHome, 'config.toml'));
+  if (accountConfig !== null && PROFILE_KEY_LINE.test(accountConfig)) throw undetermined();
+  const markers = readProjectRootMarkers(accountConfig);
+  if (markers === null) throw undetermined();
+  if (present(fsImpl, 'lstat', join(codexHome, CLOUD_CONFIG_CACHE_FILE))) throw undetermined();
+  for (const layer of [paths.systemConfig, paths.managedConfig]) {
+    const text = readSmallText(fsImpl, layer);
+    if (text !== null && (text.includes(MARKERS_KEY) || TOML_UNREADABLE_TEXT.test(text))) throw undetermined();
+  }
+  if (managedPreferencesPresent(fsImpl, paths.managedPreferencesDir)) throw undetermined();
+  return foldersUpToRoot(cwd, findProjectRoot(fsImpl, cwd, markers));
+}
+
 /**
  * 型2 の設定のフォルダの点検。codex を起動しない。通れば null、止めるなら理由の語（`project-config` か
  * `project-root`）。例外を投げない（思わない誤りも `project-root` にする）。
@@ -1171,20 +1194,7 @@ export function checkProjectFolders({ cwd, codexHome, launchArgs = [], fs: fsImp
     if (!isAbsolute(cwd) || !isAbsolute(codexHome)) return GUARD_UNVERIFIED.projectRoot;
     if (present(fsImpl, 'lstat', join(cwd, PROJECT_CONFIG_DIR))) return GUARD_UNVERIFIED.projectConfig;
     if (!Array.isArray(launchArgs) || launchArgsChangeProjectRoot(launchArgs)) return GUARD_UNVERIFIED.projectRoot;
-    const accountConfig = readSmallText(fsImpl, join(codexHome, 'config.toml'));
-    if (accountConfig !== null && PROFILE_KEY_LINE.test(accountConfig)) return GUARD_UNVERIFIED.projectRoot;
-    const markers = readProjectRootMarkers(accountConfig);
-    if (markers === null) return GUARD_UNVERIFIED.projectRoot;
-    if (present(fsImpl, 'lstat', join(codexHome, CLOUD_CONFIG_CACHE_FILE))) return GUARD_UNVERIFIED.projectRoot;
-    for (const layer of [paths.systemConfig, paths.managedConfig]) {
-      const text = readSmallText(fsImpl, layer);
-      if (text !== null && (text.includes(MARKERS_KEY) || TOML_UNREADABLE_TEXT.test(text))) {
-        return GUARD_UNVERIFIED.projectRoot;
-      }
-    }
-    if (managedPreferencesPresent(fsImpl, paths.managedPreferencesDir)) return GUARD_UNVERIFIED.projectRoot;
-    const root = findProjectRoot(fsImpl, cwd, markers);
-    const folders = foldersUpToRoot(cwd, root);
+    const folders = projectFolders(fsImpl, { cwd, codexHome, paths });
     if (folders.some(dir => present(fsImpl, 'lstat', join(dir, PROJECT_CONFIG_DIR)))) {
       return GUARD_UNVERIFIED.projectConfig;
     }
@@ -1200,6 +1210,33 @@ export function checkProjectFolders({ cwd, codexHome, launchArgs = [], fs: fsImp
     return null;
   } catch {
     return GUARD_UNVERIFIED.projectRoot;
+  }
+}
+
+// --- 書ける所を変える設定の点検 ----------------------------------------------------------------
+
+const DENY_ONLY_WORKSPACE_PROFILE = /^default_permissions="claude-ws-/;
+// 書ける所を変える設定の名と、その名をエスケープで書きうる字。鍵か注記かは見分けず、字が在れば止める。
+const WORKSPACE_WRITE_TEXT = /sandbox_workspace_write|\\[uUx]/;
+
+/**
+ * 書ける所を変える設定の点検（拒むだけの権限の組で、名が claude-ws のときだけ使う）。codex を起動しない。
+ * Codex が読む設定の層のファイルのどれかに `sandbox_workspace_write` の字が在れば止める。プロジェクトの層は、
+ * 信頼済みのときだけ `-s` に効くが、信頼の有無は見ない。ファイルが無いのは通し、在るのに読めない・根を
+ * 決められない・中身を字で照らせない層（クラウドの控えと MDM の設定）が在るときは止める。
+ * 通れば null、止めるなら `workspace-config`。例外を投げない。
+ * @param {{ cwd: string, codexHome: string, fs?: object, paths?: object }} options checkProjectFolders と同じ
+ * @returns {string|null}
+ */
+export function checkWorkspaceConfig({ cwd, codexHome, fs: fsImpl = NODE_PROJECT_FS, paths = PROJECT_LAYER_PATHS } = {}) {
+  try {
+    if (!isAbsolute(cwd) || !isAbsolute(codexHome)) return GUARD_UNVERIFIED.workspaceConfig;
+    const files = [join(codexHome, 'config.toml'), paths.systemConfig, paths.managedConfig,
+      ...projectFolders(fsImpl, { cwd, codexHome, paths }).map(dir => join(dir, PROJECT_CONFIG_DIR, 'config.toml'))];
+    return files.some(path => WORKSPACE_WRITE_TEXT.test(readSmallText(fsImpl, path) ?? ''))
+      ? GUARD_UNVERIFIED.workspaceConfig : null;
+  } catch {
+    return GUARD_UNVERIFIED.workspaceConfig;
   }
 }
 
@@ -1314,6 +1351,8 @@ export function checkFeedbackConfig({ codexHome, fs: fsImpl = NODE_PROJECT_FS } 
  * 点検を起動せず { ok: false, kind: 'argument-rejected', reason: 'form', detail: 'read-scope-workspace-denied' }。
  * 型1〜3のどれでも、続けてフィードバックの設定の点検（checkFeedbackConfig）を行い、通らなければ点検を
  * 起動せずに feedback。
+ * 拒むだけの権限の組で名が claude-ws のときは、続けて書ける所を変える設定の点検（checkWorkspaceConfig）を行い、
+ * 通らなければ点検を起動せずに workspace-config。
  * 型2 では、点検を起動する前に設定のフォルダの点検（checkProjectFolders）を行い、通らなければ点検を
  * 起動せずに project-config か project-root。
  * 点検が通らなければ { ok: false, kind: 'guard-unverified', reason }。通れば
@@ -1346,6 +1385,10 @@ export async function prepareGuardedLaunch({ args, caller, codexPath, codexHome,
   if (workspaceDetail !== null) return Object.freeze({ ...reject(workspaceDetail), kind: ARGUMENT_REJECTED_KIND });
   const feedbackReason = checkFeedbackConfig({ codexHome, fs: projectFs });
   if (feedbackReason !== null) return unverified(feedbackReason);
+  if (built.configOverrides.some(value => DENY_ONLY_WORKSPACE_PROFILE.test(value))) {
+    const workspaceReason = checkWorkspaceConfig({ cwd, codexHome, fs: projectFs, paths: projectLayerPaths });
+    if (workspaceReason !== null) return unverified(workspaceReason);
+  }
   if (built.form === LAUNCH_FORM.interactive) {
     const projectReason = checkProjectFolders({
       cwd, codexHome, launchArgs: built.launchArgs, fs: projectFs, paths: projectLayerPaths,

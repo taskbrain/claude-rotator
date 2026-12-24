@@ -27,7 +27,7 @@ import {
   ARGUMENT_REJECTED_KIND, CLOUD_CONFIG_CACHE_FILE, CODEX_GUARD_CHECK_MAX_STDOUT_BYTES, CODEX_GUARD_CHECK_TIMEOUT_MS,
   DEFAULT_PROJECT_ROOT_MARKERS, GUARD_CHECK_FEATURES_ARGS, GUARD_CHECK_FEATURES_WHEN_LISTED, GUARD_CHECK_MCP_ARGS, GUARD_UNVERIFIED, GUARD_UNVERIFIED_KIND,
   MANAGED_PREFERENCES_FILE, NO_DAEMON_ARG, PROJECT_CHECK_MAX_FILE_BYTES, PROJECT_LAYER_PATHS,
-  buildGuardCheckArgs, buildLaunchArgs, checkFeedbackConfig, checkProjectFolders, formatGuardUnverified,
+  buildGuardCheckArgs, buildLaunchArgs, checkFeedbackConfig, checkProjectFolders, checkWorkspaceConfig, formatGuardUnverified,
   judgeFeaturesList, judgeFeedbackConfig, judgeMcpList, launchArgsChangeProjectRoot, prepareGuardedLaunch,
   readProjectRootMarkers, resolveLaunchWorkingDirectory, runGuardCheck,
 } from '../../src/codex/account-config.js';
@@ -1378,6 +1378,95 @@ for (const name of [DENY_RO, DENY_WS]) {
   });
 }
 
+// --- 書ける所を変える設定の点検（claude-ws の組だけ） --------------------------------------------
+
+const WORKSPACE_WRITE_CONFIGS = [
+  ['removes /tmp', '[sandbox_workspace_write]\nexclude_slash_tmp = true\n'],
+  ['removes TMPDIR', '[sandbox_workspace_write]\nexclude_tmpdir_env_var = true\n'],
+  ['adds a writable folder', '[sandbox_workspace_write]\nwritable_roots = ["/zz"]\n'],
+  ['allows the network', 'sandbox_workspace_write.network_access = true\n'],
+  ['appears only in a comment', '# sandbox_workspace_write\n'],
+];
+const denyWsArgs = () => denyJobArgs(denyValues(DENY_WS));
+
+test('a claude-ws job stops with workspace-config before any check when a settings file mentions sandbox_workspace_write', async t => {
+  const h = await guardHarness(t);
+  const layers = testLayerPaths(h.isolation.root);
+  const account = join(h.codexHome, 'config.toml');
+  const files = [account, layers.systemConfig, layers.managedConfig,
+    join(h.realWorkDir, '.codex', 'config.toml'), join(h.isolation.root, '.codex', 'config.toml')];
+  for (const path of files) {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    for (const [name, text] of WORKSPACE_WRITE_CONFIGS) {
+      // 口座の config.toml は login が書く全文に足す（一番上の階層の鍵と注記は頭に、表は末尾に）。
+      const own = text.startsWith('[') ? `${ACCOUNT_CONFIG_TOML}\n${text}` : `${text}${ACCOUNT_CONFIG_TOML}`;
+      await writeFile(path, path === account ? own : text, { mode: 0o600 });
+      assertUnverified(await h.run(denyWsArgs()), GUARD_UNVERIFIED.workspaceConfig);
+      assert.equal(h.isolation.spawnCalls.length, 0, `${name}: ${path}`);
+    }
+    // 関わりの無い設定は通る。
+    await writeFile(path, path === account ? ACCOUNT_CONFIG_TOML : 'model = "zz"\n', { mode: 0o600 });
+    assert.equal((await h.run(denyWsArgs())).ok, true, path);
+    h.isolation.spawnCalls.length = 0;
+  }
+});
+
+test('a claude-ro job, -s, and the read scope pair are not stopped by sandbox_workspace_write settings', async t => {
+  const h = await guardHarness(t);
+  const read = join(h.isolation.root, 'zz-read', 'map');
+  await mkdir(read, { recursive: true, mode: 0o700 });
+  await mkdir(join(h.realWorkDir, '.codex'), { mode: 0o700 });
+  await writeFile(join(h.realWorkDir, '.codex', 'config.toml'), WORKSPACE_WRITE_CONFIGS[0][1], { mode: 0o600 });
+  await h.setAccountConfig(`${ACCOUNT_CONFIG_TOML}\n${WORKSPACE_WRITE_CONFIGS[0][1]}`);
+  for (const args of [denyJobArgs(denyValues(DENY_RO)), REVIEW_ARGS, IMAGE_ARGS, scopedJobArgs([read])]) {
+    const result = await h.run(args);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual([...result.launch.args], [...FIRST_LAYER_ARGS, ...args]);
+  }
+  assertUnverified(await h.run(denyWsArgs()), GUARD_UNVERIFIED.workspaceConfig);
+});
+
+test('the workspace config check passes missing files and stops when a file or the project root cannot be determined', async t => {
+  const h = await projectHarness(t);
+  const sub = await h.dir(h.project, 'sub');
+  const check = (fsOptions, extra) =>
+    checkWorkspaceConfig({ cwd: sub, codexHome: h.codexHome, fs: confinedProjectFs(h.root, fsOptions), paths: h.paths, ...extra });
+  const stop = GUARD_UNVERIFIED.workspaceConfig;
+  assert.equal(check(), null, 'no settings files besides the one login writes');
+  const projectConfig = join(await h.dir(h.project, '.codex'), 'config.toml');
+  assert.equal(check(), null, 'a .codex folder without config.toml');
+  await writeFile(projectConfig, 'model = "zz"\n', { mode: 0o600 });
+  assert.equal(check(), null);
+  for (const method of ['stat', 'readFile']) {
+    assert.equal(check({ fail: { [method]: path => (path === projectConfig ? 'EACCES' : null) } }), stop, method);
+  }
+  await writeFile(projectConfig, `#${'z'.repeat(PROJECT_CHECK_MAX_FILE_BYTES)}`, { mode: 0o600 });
+  assert.equal(check(), stop, 'too large');
+  await writeFile(projectConfig, '["sandbox_workspace_writ\\u0065"]\nexclude_slash_tmp = true\n', { mode: 0o600 });
+  assert.equal(check(), stop, 'an escaped name');
+  await rm(projectConfig);
+  await h.dir(projectConfig);
+  assert.equal(check(), stop, 'not a file');
+  await rm(projectConfig, { recursive: true });
+  // 根より上の .codex は、Codex が読まないので見ない。
+  await h.dir(h.root, '.codex');
+  await writeFile(join(h.root, '.codex', 'config.toml'), WORKSPACE_WRITE_CONFIGS[0][1], { mode: 0o600 });
+  assert.equal(check(), null, 'above the project root');
+  // 中身を字で照らせない層と、根を決められない設定。
+  await writeFile(join(h.codexHome, CLOUD_CONFIG_CACHE_FILE), '{}', { mode: 0o600 });
+  assert.equal(check(), stop, 'cloud settings cache');
+  await rm(join(h.codexHome, CLOUD_CONFIG_CACHE_FILE));
+  await h.dir(h.paths.managedPreferencesDir);
+  await writeFile(join(h.paths.managedPreferencesDir, MANAGED_PREFERENCES_FILE), '', { mode: 0o600 });
+  assert.equal(check(), stop, 'managed preferences');
+  await rm(join(h.paths.managedPreferencesDir, MANAGED_PREFERENCES_FILE));
+  await h.setAccountConfig(`profile = "zz"\n${ACCOUNT_CONFIG_TOML}`);
+  assert.equal(check(), stop, 'a profile');
+  await rm(join(h.codexHome, 'config.toml'));
+  assert.equal(check(), null, 'a missing account config.toml is left to the feedback check');
+  assert.equal(check({}, { cwd: 'zz' }), stop, 'a relative folder');
+});
+
 test('a deny-only profile job does not check the working directory against the denied places, like -s', async t => {
   const h = await guardHarness(t);
   const result = await h.run(denyJobArgs(denyValues(DENY_WS)), { processCwd: () => homedir(), realpath: path => path });
@@ -1611,11 +1700,11 @@ test('every guard check reason word can be produced', () => {
   // フィードバックの設定の点検の止まり方の表（下の FEEDBACK_UNVERIFIED_TEXTS）も合わせる。
   const produced = new Set([...GUARD_STOP_CASES.map(entry => entry[2]),
     ...PROJECT_ROOT_CASES.map(() => GUARD_UNVERIFIED.projectRoot), GUARD_UNVERIFIED.projectConfig,
-    ...FEEDBACK_UNVERIFIED_TEXTS.map(([, text]) => judgeFeedbackConfig(text))]);
+    ...FEEDBACK_UNVERIFIED_TEXTS.map(([, text]) => judgeFeedbackConfig(text)), checkWorkspaceConfig({ cwd: 'zz', codexHome: 'zz' })]);
   assert.deepEqual([...produced].sort(), Object.values(GUARD_UNVERIFIED).sort());
   assert.deepEqual(Object.values(GUARD_UNVERIFIED).sort(),
     ['exit', 'feature-enabled', 'feedback', 'mcp-present', 'output-format', 'project-config', 'project-root', 'timeout',
-      'too-large']);
+      'too-large', 'workspace-config']);
 });
 
 test('the guard check reads standard output up to exactly the limit', async t => {
