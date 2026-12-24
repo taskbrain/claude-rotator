@@ -37,7 +37,7 @@
 //     型を足す・変えるときは、要る呼出し元と理由を書いて、レビューを通してから変える。
 //   - 起動の引数の組立: 第1層を先頭に付け、型2（引数の無い対話）でだけ、その直後に --no-daemon を
 //     1回付け、その後ろに利用者の引数をそのまま並べる。型1と型3には --no-daemon を付けない。
-//   - フィードバックの設定の点検（下の2つの点検より前。codex を起動しない）: 型1〜3のどれでも、選んだ口座の
+//   - フィードバックの設定の点検（下の3つの点検より前。codex を起動しない）: 型1〜3のどれでも、選んだ口座の
 //     フォルダの config.toml に、[feedback] の表の `enabled = false` が決まった形で1つだけあるかを字で照らす。
 //     無い・読めない・ほかの書き方で feedback を定義しているときは `feedback` で止める。第1層の -c は
 //     exec を通る起動にしか付かないので、第2層の値が口座のフォルダに在ることを、起動の前に確かめるため。
@@ -67,7 +67,8 @@
 // 種類・実体（装置と i-node）・実パスを求めるところだけで、中身は読まない。読むのは、作業フォルダの
 // 実パスと、フィードバックの設定の点検が読む口座の config.toml と、型2 の設定のフォルダの点検が見るファイルの
 // 有無と、根の決め方に要る小さなファイル（口座の config.toml・システムと管理の層の config・git の worktree の
-// 指し先）だけで、どれも 64 KiB までにする。
+// 指し先）と、書ける所を変える設定の点検が読む、作業フォルダから根までの各 .codex/config.toml（ホームのフォルダが
+// 入るときは ~/.codex/config.toml も）だけで、どれも 64 KiB までにする。
 // 型1の形は、Codex CLI のジョブを非対話の `codex exec … -` の形で起動するほかのツールの起動の形に合わせてある。
 // その起動の形か型1の形を変えるときは、test/codex/account-config.test.js の回帰の見本と照らし直す。
 import { spawn as spawnChild } from 'node:child_process';
@@ -882,7 +883,7 @@ export function resolveLaunchWorkingDirectory({ processCwd = () => process.cwd()
 // 合わせて決まる。ここでは口座の config の値だけを使い、ほかの層が目印を変えうるときは止める側に倒す。
 // Codex が点検の対象にしない所（クラウドから配る設定の初回、`.codex/` の外で効くものなど）は既知の限り。
 
-/** 型2 の点検が見る、プロジェクトの層の外の置き場（試験では仮のフォルダへ向ける）。 */
+/** 型2 の設定のフォルダの点検と、書ける所を変える設定の点検が見る、プロジェクトの層の外の置き場（試験では仮のフォルダへ向ける）。 */
 export const PROJECT_LAYER_PATHS = Object.freeze({
   systemConfig: '/etc/codex/config.toml', // システムの層
   managedConfig: '/etc/codex/managed_config.toml', // ファイルで置く管理の層（Unix）
@@ -1366,8 +1367,8 @@ export function checkFeedbackConfig({ codexHome, fs: fsImpl = NODE_PROJECT_FS } 
  *   spawn?: Function, scheduler?: object, timeoutMs?: number, maxBytes?: number,
  *   processCwd?: () => string, realpath?: (path: string) => string,
  *   projectFs?: object, projectLayerPaths?: object, readScopeFs?: object,
- * }} options projectFs と projectLayerPaths は、フィードバックの設定の点検と設定のフォルダの点検のファイルの
- *   道具と、プロジェクトの層の外の置き場。readScopeFs は読む範囲を縛る組の確かめのファイルの道具（どれも
+ * }} options projectFs と projectLayerPaths は、フィードバックの設定の点検・書ける所を変える設定の点検・設定の
+ *   フォルダの点検のファイルの道具と、プロジェクトの層の外の置き場。readScopeFs は読む範囲を縛る組の確かめのファイルの道具（どれも
  *   試験のため。省けば本物）
  */
 export async function prepareGuardedLaunch({ args, caller, codexPath, codexHome, env, spawn, scheduler,
