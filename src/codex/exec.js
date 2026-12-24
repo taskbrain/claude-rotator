@@ -615,8 +615,9 @@ export function launchAndRelay(launch, { spawn = spawnChild, signals = processSi
  *   processCwd?: () => string, realpath?: (path: string) => string, scheduler?: object,
  *   projectFs?: object, projectLayerPaths?: object,
  * }} [deps] 差し替えの部品（テストのため）。省いたものは本物を使う。request と readControlToken は、
- *   consultDaemon を省いたときの consultDaemonSelect へ渡す。projectFs と projectLayerPaths は、型2 の設定の
- *   フォルダの点検のファイルの道具と、プロジェクトの層の外の置き場（MDM の設定のファイルの置き場を含む）。
+ *   consultDaemon を省いたときの consultDaemonSelect へ渡す。projectFs と projectLayerPaths は、
+ *   フィードバックの設定の点検・書ける所を変える設定の点検・型2 の設定のフォルダの点検のファイルの道具と、
+ *   プロジェクトの層の外の置き場（MDM の設定のファイルの置き場を含む）。
  * @returns {Promise<number>} 終了コード
  */
 export async function runExec(argv = [], io = {}, deps = {}) {
