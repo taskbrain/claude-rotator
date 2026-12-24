@@ -26,15 +26,26 @@
 //           （それ自身・その下・その上でない）ものだけにする（ホームの下のほかのフォルダは通す）。重なりは
 //           字と、実体（装置と i-node。祖先も含む）の両方で照らす。表は作業フォルダも読ませるので、
 //           この組があるときは、作業フォルダの実パスも同じ置き場の決まりで照らす（prepareGuardedLaunch）。
+//           表のうち拒むだけの権限の組（sandbox_mode・default_permissions・permissions.<名>.extends・
+//           permissions.<名>.filesystem の4つ。名は claude-ro-<16進8桁> か claude-ws-<16進8桁>）は、-s の
+//           代わりに、組込みの権限（:read-only か :workspace）を名指しのファイルの "deny" だけで狭めるもの。
+//           4つがそろい、名が同じときだけ通し、-s とも上の組とも一緒に置けない。"deny" の path は、広げる
+//           ことが無いので、字の形だけを見て、在るか・どこを指すかは照らさない。名が claude-ws の組が
+//           あるときは、書ける所を変える設定の点検（下）も行う。
 //       型2 引数の無い対話（exec と shim）: 語が1つも無い並び。
 //       型3 版の表示（exec だけ）: `--version` の1語。shim は口座を選ばずに素通しにする。
 //     型を足す・変えるときは、要る呼出し元と理由を書いて、レビューを通してから変える。
 //   - 起動の引数の組立: 第1層を先頭に付け、型2（引数の無い対話）でだけ、その直後に --no-daemon を
 //     1回付け、その後ろに利用者の引数をそのまま並べる。型1と型3には --no-daemon を付けない。
-//   - フィードバックの設定の点検（下の2つの点検より前。codex を起動しない）: 型1〜3のどれでも、選んだ口座の
+//   - フィードバックの設定の点検（下の3つの点検より前。codex を起動しない）: 型1〜3のどれでも、選んだ口座の
 //     フォルダの config.toml に、[feedback] の表の `enabled = false` が決まった形で1つだけあるかを字で照らす。
 //     無い・読めない・ほかの書き方で feedback を定義しているときは `feedback` で止める。第1層の -c は
 //     exec を通る起動にしか付かないので、第2層の値が口座のフォルダに在ることを、起動の前に確かめるため。
+//   - 書ける所を変える設定の点検（起動ごとの点検より前。codex を起動しない）: 拒むだけの権限の組で名が claude-ws
+//     のときだけ、Codex が読む設定の層のファイル（口座の config.toml・システムと管理の層・作業フォルダから根までの
+//     .codex/config.toml）に `sandbox_workspace_write` の字が在れば `workspace-config` で止める。この設定は
+//     `-s workspace-write` の書ける所を変えるが、組込みの :workspace には効かないので、一時の置き場を外す設定が
+//     在ると、組のほうが広く書けてしまうため。
 //   - 起動ごとの点検（Codex CLI の更新で遮断が黙って外れないように）: codex を起動する直前に毎回、
 //     選んだ口座のフォルダを CODEX_HOME にし、子と同じ作業フォルダ（exec 自身の作業フォルダの実パス）
 //     で、第1層の後ろに型1の -c の値を同じ順で付けた `features list` と `mcp list --json` を、本物の
@@ -42,7 +53,7 @@
 //     画面の操作に関わる機能が（行が在れば）どれも false で、MCP サーバが0件のときだけ通す。通らなければ
 //     codex を起動せず、標準エラーに `guard unverified (<理由>)` の
 //     1行を出す（値は出さない）。
-//   - 型2 の設定のフォルダの点検（上の2つの点検より前。codex を起動しない）: 型2（引数の無い対話）でだけ、
+//   - 型2 の設定のフォルダの点検（フィードバックの設定の点検の後、起動ごとの点検より前。codex を起動しない）: 型2（引数の無い対話）でだけ、
 //     作業フォルダの実パスから、Codex と同じ決め方で求めた根までの各フォルダに `.codex` が在るか（種類を
 //     問わず、有無だけ。中身は読まない）を見る。作業フォルダが git の linked worktree のときは、本体の側の
 //     同じ位置の `.codex` も見る。1つでも在れば `project-config` で止める（信頼済みのフォルダでも止める）。
@@ -56,7 +67,8 @@
 // 種類・実体（装置と i-node）・実パスを求めるところだけで、中身は読まない。読むのは、作業フォルダの
 // 実パスと、フィードバックの設定の点検が読む口座の config.toml と、型2 の設定のフォルダの点検が見るファイルの
 // 有無と、根の決め方に要る小さなファイル（口座の config.toml・システムと管理の層の config・git の worktree の
-// 指し先）だけで、どれも 64 KiB までにする。
+// 指し先）と、書ける所を変える設定の点検が読む、作業フォルダから根までの各 .codex/config.toml（ホームのフォルダが
+// 入るときは ~/.codex/config.toml も）だけで、どれも 64 KiB までにする。
 // 型1の形は、Codex CLI のジョブを非対話の `codex exec … -` の形で起動するほかのツールの起動の形に合わせてある。
 // その起動の形か型1の形を変えるときは、test/codex/account-config.test.js の回帰の見本と照らし直す。
 import { spawn as spawnChild } from 'node:child_process';
@@ -145,6 +157,25 @@ const READ_SCOPE_FILESYSTEM_PATTERN = new RegExp(
 const READ_SCOPE_ROOT_ENTRY = /"(\/[^"\\\x00-\x1f\x7f]*)"="read", /g;
 
 /**
+ * 拒むだけの権限の組の extends の形。名の ro・ws と、広げる元の組込みの権限の組合せを2通りに固定する。
+ * 捕まえる組は名（どちらか一方だけが入る）。
+ */
+const DENY_ONLY_EXTENDS_PATTERN = new RegExp(
+  '^permissions\\.(?:(claude-ro-[0-9a-f]{8})\\.extends=":read-only"|(claude-ws-[0-9a-f]{8})\\.extends=":workspace")$',
+);
+/**
+ * 拒むだけの権限の組の filesystem の表の形。`/` で始まる path の "deny" だけを1件以上並べる（区切りは空白の無い
+ * `,`、末尾のカンマなし）。path は `*`・`?`・空白を含んでよく、引用符・バックスラッシュ・制御文字は含めない。
+ * 引用符が path の終わりを1通りに決めるので、照合の手間は長さに比例する。捕まえる組は名と、path の並び。
+ */
+const DENY_ONLY_ENTRY = '"\\/[^"\\\\\\x00-\\x1f\\x7f]*" = "deny"';
+const DENY_ONLY_FILESYSTEM_PATTERN = new RegExp(
+  `^permissions\\.(claude-(?:ro|ws)-[0-9a-f]{8})\\.filesystem=\\{(${DENY_ONLY_ENTRY}(?:,${DENY_ONLY_ENTRY})*)\\}$`,
+);
+/** 拒むだけの権限の組の filesystem の表から、path を1つずつ取り出す形。 */
+const DENY_ONLY_PATH = /"(\/[^"]*)" = "deny"/g;
+
+/**
  * 通すキーの表（型1の -c の値）。値の語が keyPattern に合えばその項目と照らし、語の全体が pattern に
  * 合うときだけ通す。key は項目ごとに固定の名で、1回までの確かめと README の照らし合わせに使う。
  * -c と値は別の語。
@@ -153,9 +184,17 @@ const READ_SCOPE_ROOT_ENTRY = /"(\/[^"\\\x00-\x1f\x7f]*)"="read", /g;
  *   - default_permissions と permissions.cjob-ro-<16進8桁>.filesystem: 同じツールが、Codex に読ませる範囲を
  *     名指しのフォルダと作業フォルダだけに縛るジョブで、組で渡す（名は `cjob-ro-` と小文字の16進8桁で、ジョブごとに変わる。
  *     組込みの名を指せない）。組・8桁の一致・-s を置かないこと・名指しのフォルダの確かめは、照合の側で行う。
+ *   - sandbox_mode・default_permissions・permissions.<名>.extends・permissions.<名>.filesystem: 同じ種類のほかの
+ *     ツールが、-s と同じ書ける所のまま名指しのファイルだけを読ませないジョブで、4つの組で渡す（名は
+ *     claude-ro-<16進8桁> か claude-ws-<16進8桁>）。sandbox_mode は、書く形でも "read-only" だけ（権限の組が
+ *     効かないときに、書込みが広い側へ倒れないように。そのとき、名指しのファイルの読取は止まらない）。組・名の一致・-s を置かないことは、照合の側で見る。
+ * default_permissions の pattern の捕まえる組は、1つ目が cjob-ro の16進8桁、2つ目が拒むだけの権限の組の名。
  */
-const READ_SCOPE_PROFILE_KEY = 'default_permissions';
+const PROFILE_KEY = 'default_permissions';
 const READ_SCOPE_FILESYSTEM_KEY = 'permissions.cjob-ro-<id>.filesystem';
+const DENY_ONLY_SANDBOX_KEY = 'sandbox_mode';
+const DENY_ONLY_EXTENDS_KEY = 'permissions.<name>.extends';
+const DENY_ONLY_FILESYSTEM_KEY = 'permissions.<name>.filesystem';
 export const ALLOWED_CONFIG_OVERRIDES = Object.freeze([
   Object.freeze({
     key: 'model_reasoning_effort', keyPattern: /^model_reasoning_effort=/, pattern: /^model_reasoning_effort=[a-z]+$/,
@@ -164,12 +203,27 @@ export const ALLOWED_CONFIG_OVERRIDES = Object.freeze([
     key: 'features.image_generation', keyPattern: /^features\.image_generation=/, pattern: /^features\.image_generation=true$/,
   }),
   Object.freeze({
-    key: READ_SCOPE_PROFILE_KEY, keyPattern: /^default_permissions=/, pattern: /^default_permissions="cjob-ro-([0-9a-f]{8})"$/,
+    key: PROFILE_KEY,
+    keyPattern: /^default_permissions=/,
+    pattern: /^default_permissions="(?:cjob-ro-([0-9a-f]{8})|(claude-(?:ro|ws)-[0-9a-f]{8}))"$/,
   }),
   Object.freeze({
     key: READ_SCOPE_FILESYSTEM_KEY,
     keyPattern: /^permissions\.cjob-ro-[0-9a-f]{8}\.filesystem=/,
     pattern: READ_SCOPE_FILESYSTEM_PATTERN,
+  }),
+  Object.freeze({
+    key: DENY_ONLY_SANDBOX_KEY, keyPattern: /^sandbox_mode=/, pattern: /^sandbox_mode="read-only"$/,
+  }),
+  Object.freeze({
+    key: DENY_ONLY_EXTENDS_KEY,
+    keyPattern: /^permissions\.claude-(?:ro|ws)-[0-9a-f]{8}\.extends=/,
+    pattern: DENY_ONLY_EXTENDS_PATTERN,
+  }),
+  Object.freeze({
+    key: DENY_ONLY_FILESYSTEM_KEY,
+    keyPattern: /^permissions\.claude-(?:ro|ws)-[0-9a-f]{8}\.filesystem=/,
+    pattern: DENY_ONLY_FILESYSTEM_PATTERN,
   }),
 ]);
 
@@ -242,6 +296,10 @@ export const FORM_REJECTION = Object.freeze({
   readRootMissing: 'read-root-missing', // 名指しのフォルダが無い・フォルダでない
   readRootNotPhysical: 'read-root-not-physical', // 名指しのフォルダの実パスが元の字と違う（リンクを含むなど）
   readScopeWorkspaceDenied: 'read-scope-workspace-denied', // 読む範囲を縛る組があり、作業フォルダが、readRootDenied と同じ決まりに当たる
+  denyOnlyIncomplete: 'deny-only-incomplete', // 拒むだけの権限の組の4つのどれかが欠ける
+  denyOnlyMismatch: 'deny-only-mismatch', // 拒むだけの権限の組の名がそろっていない
+  denyOnlyWithSandbox: 'deny-only-with-sandbox', // 拒むだけの権限の組と -s が一緒にある
+  denyOnlyWithReadScope: 'deny-only-with-read-scope', // 拒むだけの権限の組と、読む範囲を縛る組が混ざる
 });
 
 /**
@@ -379,10 +437,10 @@ function readRootRejection(root, fsImpl, denied) {
 }
 
 // 読む範囲を縛る組（default_permissions と permissions.<名>.filesystem）を照らす。組が無ければ null。
-function readScopeRejection(readScope, sandboxGiven, { accountsDir, fs: fsImpl }) {
-  const profile = readScope.get(READ_SCOPE_PROFILE_KEY);
-  const filesystem = readScope.get(READ_SCOPE_FILESYSTEM_KEY);
-  if (!profile && !filesystem) return null;
+function readScopeRejection(overrides, sandboxGiven, { accountsDir, fs: fsImpl }) {
+  const profile = overrides.get(PROFILE_KEY);
+  const filesystem = overrides.get(READ_SCOPE_FILESYSTEM_KEY);
+  if (!profile?.[1] && !filesystem) return null; // 拒むだけの権限の組の名は、denyOnlyRejection が照らし終えている
   if (!profile || !filesystem) return FORM_REJECTION.readScopeUnpaired;
   if (profile[1] !== filesystem[1]) return FORM_REJECTION.readScopeMismatch;
   if (sandboxGiven) return FORM_REJECTION.readScopeWithSandbox;
@@ -393,6 +451,24 @@ function readScopeRejection(readScope, sandboxGiven, { accountsDir, fs: fsImpl }
     const detail = readRootRejection(root, fsImpl, denied);
     if (detail) return detail;
   }
+  return null;
+}
+
+// 拒むだけの権限の組（4つの -c）を照らす。組の語が1つも無ければ null。default_permissions は、名の形で
+// どちらの組の語かを見分ける。
+function denyOnlyRejection(overrides, sandboxGiven) {
+  const profile = overrides.get(PROFILE_KEY);
+  const sandboxMode = overrides.get(DENY_ONLY_SANDBOX_KEY);
+  const base = overrides.get(DENY_ONLY_EXTENDS_KEY);
+  const filesystem = overrides.get(DENY_ONLY_FILESYSTEM_KEY);
+  const name = profile?.[2];
+  if (!name && !sandboxMode && !base && !filesystem) return null;
+  if (profile?.[1] || overrides.has(READ_SCOPE_FILESYSTEM_KEY)) return FORM_REJECTION.denyOnlyWithReadScope;
+  if (!name || !sandboxMode || !base || !filesystem) return FORM_REJECTION.denyOnlyIncomplete;
+  if ((base[1] ?? base[2]) !== name || filesystem[1] !== name) return FORM_REJECTION.denyOnlyMismatch;
+  if (sandboxGiven) return FORM_REJECTION.denyOnlyWithSandbox;
+  const paths = [...filesystem[2].matchAll(DENY_ONLY_PATH)].map(entry => entry[1]);
+  if (new Set(paths).size !== paths.length) return FORM_REJECTION.duplicate;
   return null;
 }
 
@@ -423,8 +499,8 @@ function readScopeFsOrDefault(readScopeFs) {
  * @returns {string|null}
  */
 function readScopeWorkspaceRejection(configOverrides, cwd, { accountsDir, fs: fsImpl }) {
-  const profileEntry = ALLOWED_CONFIG_OVERRIDES.find(entry => entry.key === READ_SCOPE_PROFILE_KEY);
-  if (!configOverrides.some(value => profileEntry.keyPattern.test(value))) return null;
+  const filesystemEntry = ALLOWED_CONFIG_OVERRIDES.find(entry => entry.key === READ_SCOPE_FILESYSTEM_KEY);
+  if (!configOverrides.some(value => filesystemEntry.keyPattern.test(value))) return null;
   const denied = readScopeDeniedPlaces(fsImpl, accountsDir);
   const path = resolve(cwd);
   if (overlapsDeniedPlace(path, denied) || overlapsDeniedIdentity(path, fsImpl, denied)) {
@@ -437,7 +513,7 @@ function readScopeWorkspaceRejection(configOverrides, cwd, { accountsDir, fs: fs
 function matchExecMiddle(middle, readScopeOptions) {
   const seen = new Set();
   const configOverrides = [];
-  const readScope = new Map();
+  const overrides = new Map();
   let imageCount = 0;
   for (let i = 0; i < middle.length; i += 1) {
     const word = middle[i];
@@ -462,7 +538,7 @@ function matchExecMiddle(middle, readScopeOptions) {
         const seenKey = `-c ${entry.key}`;
         if (seen.has(seenKey)) return { rejected: FORM_REJECTION.duplicate };
         seen.add(seenKey);
-        if (entry.key === READ_SCOPE_PROFILE_KEY || entry.key === READ_SCOPE_FILESYSTEM_KEY) readScope.set(entry.key, match);
+        overrides.set(entry.key, match);
         configOverrides.push(value);
         continue;
       }
@@ -478,8 +554,9 @@ function matchExecMiddle(middle, readScopeOptions) {
     return { rejected: FORM_REJECTION.unknownWord };
   }
   if (imageCount > 0 && !seen.has(SEPARATOR)) return { rejected: FORM_REJECTION.missingSeparator };
-  const readScopeDetail = readScopeRejection(readScope, seen.has('-s'), readScopeOptions);
-  if (readScopeDetail) return { rejected: readScopeDetail };
+  const scopeDetail = denyOnlyRejection(overrides, seen.has('-s'))
+    ?? readScopeRejection(overrides, seen.has('-s'), readScopeOptions);
+  if (scopeDetail) return { rejected: scopeDetail };
   return { configOverrides };
 }
 
@@ -582,6 +659,7 @@ export const GUARD_UNVERIFIED = Object.freeze({
   projectConfig: 'project-config', // 型2：作業フォルダから根まで（linked worktree では本体の側の同じ位置も）に .codex が在る
   projectRoot: 'project-root', // 型2：根を Codex と同じに決められない、または決め方がずれうる
   feedback: 'feedback', // 口座の config.toml に、フィードバックの送信を止める設定が決まった形で無い
+  workspaceConfig: 'workspace-config', // claude-ws の組：書ける所を変える設定が在る、または無いと確かめられない
 });
 
 /** 点検が通らなかった結果の種類（拒否の結果の種類と見分けるため）。 */
@@ -608,8 +686,8 @@ const KILL_SIGNAL = 'SIGKILL';
  *
  * includeFirstLayer を false にすると第1層を付けない（口座のフォルダの config.toml だけで遮断が
  * 効いているかを見る点検のため）。configOverrides の値は通すキーの表に合うものだけを受け、
- * 合わなければ TypeError を投げる。ここで見るのは値の形だけで、読む範囲を縛る組の組・8桁の一致・
- * 名指しのフォルダの確かめは matchLaunchForm が済ませている前提にする。
+ * 合わなければ TypeError を投げる。ここで見るのは値の形だけで、読む範囲を縛る組と拒むだけの権限の
+ * 組の組・名の一致・名指しのフォルダの確かめは matchLaunchForm が済ませている前提にする。
  *
  * @param {readonly string[]} [configOverrides] matchLaunchForm の結果の configOverrides
  * @param {{ includeFirstLayer?: boolean }} [options]
@@ -805,7 +883,7 @@ export function resolveLaunchWorkingDirectory({ processCwd = () => process.cwd()
 // 合わせて決まる。ここでは口座の config の値だけを使い、ほかの層が目印を変えうるときは止める側に倒す。
 // Codex が点検の対象にしない所（クラウドから配る設定の初回、`.codex/` の外で効くものなど）は既知の限り。
 
-/** 型2 の点検が見る、プロジェクトの層の外の置き場（試験では仮のフォルダへ向ける）。 */
+/** 型2 の設定のフォルダの点検と、書ける所を変える設定の点検が見る、プロジェクトの層の外の置き場（試験では仮のフォルダへ向ける）。 */
 export const PROJECT_LAYER_PATHS = Object.freeze({
   systemConfig: '/etc/codex/config.toml', // システムの層
   managedConfig: '/etc/codex/managed_config.toml', // ファイルで置く管理の層（Unix）
@@ -1085,6 +1163,22 @@ function managedPreferencesPresent(fsImpl, dir) {
   return names.some(name => present(fsImpl, 'lstat', join(dir, String(name), MANAGED_PREFERENCES_FILE)));
 }
 
+// 作業フォルダから、Codex と同じ決め方で求めた根までのフォルダ（作業フォルダが先）。根を決められないとき、
+// または決め方がずれうるときは投げる。
+function projectFolders(fsImpl, { cwd, codexHome, paths }) {
+  const accountConfig = readSmallText(fsImpl, join(codexHome, 'config.toml'));
+  if (accountConfig !== null && PROFILE_KEY_LINE.test(accountConfig)) throw undetermined();
+  const markers = readProjectRootMarkers(accountConfig);
+  if (markers === null) throw undetermined();
+  if (present(fsImpl, 'lstat', join(codexHome, CLOUD_CONFIG_CACHE_FILE))) throw undetermined();
+  for (const layer of [paths.systemConfig, paths.managedConfig]) {
+    const text = readSmallText(fsImpl, layer);
+    if (text !== null && (text.includes(MARKERS_KEY) || TOML_UNREADABLE_TEXT.test(text))) throw undetermined();
+  }
+  if (managedPreferencesPresent(fsImpl, paths.managedPreferencesDir)) throw undetermined();
+  return foldersUpToRoot(cwd, findProjectRoot(fsImpl, cwd, markers));
+}
+
 /**
  * 型2 の設定のフォルダの点検。codex を起動しない。通れば null、止めるなら理由の語（`project-config` か
  * `project-root`）。例外を投げない（思わない誤りも `project-root` にする）。
@@ -1101,20 +1195,7 @@ export function checkProjectFolders({ cwd, codexHome, launchArgs = [], fs: fsImp
     if (!isAbsolute(cwd) || !isAbsolute(codexHome)) return GUARD_UNVERIFIED.projectRoot;
     if (present(fsImpl, 'lstat', join(cwd, PROJECT_CONFIG_DIR))) return GUARD_UNVERIFIED.projectConfig;
     if (!Array.isArray(launchArgs) || launchArgsChangeProjectRoot(launchArgs)) return GUARD_UNVERIFIED.projectRoot;
-    const accountConfig = readSmallText(fsImpl, join(codexHome, 'config.toml'));
-    if (accountConfig !== null && PROFILE_KEY_LINE.test(accountConfig)) return GUARD_UNVERIFIED.projectRoot;
-    const markers = readProjectRootMarkers(accountConfig);
-    if (markers === null) return GUARD_UNVERIFIED.projectRoot;
-    if (present(fsImpl, 'lstat', join(codexHome, CLOUD_CONFIG_CACHE_FILE))) return GUARD_UNVERIFIED.projectRoot;
-    for (const layer of [paths.systemConfig, paths.managedConfig]) {
-      const text = readSmallText(fsImpl, layer);
-      if (text !== null && (text.includes(MARKERS_KEY) || TOML_UNREADABLE_TEXT.test(text))) {
-        return GUARD_UNVERIFIED.projectRoot;
-      }
-    }
-    if (managedPreferencesPresent(fsImpl, paths.managedPreferencesDir)) return GUARD_UNVERIFIED.projectRoot;
-    const root = findProjectRoot(fsImpl, cwd, markers);
-    const folders = foldersUpToRoot(cwd, root);
+    const folders = projectFolders(fsImpl, { cwd, codexHome, paths });
     if (folders.some(dir => present(fsImpl, 'lstat', join(dir, PROJECT_CONFIG_DIR)))) {
       return GUARD_UNVERIFIED.projectConfig;
     }
@@ -1130,6 +1211,33 @@ export function checkProjectFolders({ cwd, codexHome, launchArgs = [], fs: fsImp
     return null;
   } catch {
     return GUARD_UNVERIFIED.projectRoot;
+  }
+}
+
+// --- 書ける所を変える設定の点検 ----------------------------------------------------------------
+
+const DENY_ONLY_WORKSPACE_PROFILE = /^default_permissions="claude-ws-/;
+// 書ける所を変える設定の名と、その名をエスケープで書きうる字。鍵か注記かは見分けず、字が在れば止める。
+const WORKSPACE_WRITE_TEXT = /sandbox_workspace_write|\\[uUx]/;
+
+/**
+ * 書ける所を変える設定の点検（拒むだけの権限の組で、名が claude-ws のときだけ使う）。codex を起動しない。
+ * Codex が読む設定の層のファイルのどれかに `sandbox_workspace_write` の字が在れば止める。プロジェクトの層は、
+ * 信頼済みのときだけ `-s` に効くが、信頼の有無は見ない。ファイルが無いのは通し、在るのに読めない・根を
+ * 決められない・中身を字で照らせない層（クラウドの控えと MDM の設定）が在るときは止める。
+ * 通れば null、止めるなら `workspace-config`。例外を投げない。
+ * @param {{ cwd: string, codexHome: string, fs?: object, paths?: object }} options checkProjectFolders と同じ
+ * @returns {string|null}
+ */
+export function checkWorkspaceConfig({ cwd, codexHome, fs: fsImpl = NODE_PROJECT_FS, paths = PROJECT_LAYER_PATHS } = {}) {
+  try {
+    if (!isAbsolute(cwd) || !isAbsolute(codexHome)) return GUARD_UNVERIFIED.workspaceConfig;
+    const files = [join(codexHome, 'config.toml'), paths.systemConfig, paths.managedConfig,
+      ...projectFolders(fsImpl, { cwd, codexHome, paths }).map(dir => join(dir, PROJECT_CONFIG_DIR, 'config.toml'))];
+    return files.some(path => WORKSPACE_WRITE_TEXT.test(readSmallText(fsImpl, path) ?? ''))
+      ? GUARD_UNVERIFIED.workspaceConfig : null;
+  } catch {
+    return GUARD_UNVERIFIED.workspaceConfig;
   }
 }
 
@@ -1244,6 +1352,8 @@ export function checkFeedbackConfig({ codexHome, fs: fsImpl = NODE_PROJECT_FS } 
  * 点検を起動せず { ok: false, kind: 'argument-rejected', reason: 'form', detail: 'read-scope-workspace-denied' }。
  * 型1〜3のどれでも、続けてフィードバックの設定の点検（checkFeedbackConfig）を行い、通らなければ点検を
  * 起動せずに feedback。
+ * 拒むだけの権限の組で名が claude-ws のときは、続けて書ける所を変える設定の点検（checkWorkspaceConfig）を行い、
+ * 通らなければ点検を起動せずに workspace-config。
  * 型2 では、点検を起動する前に設定のフォルダの点検（checkProjectFolders）を行い、通らなければ点検を
  * 起動せずに project-config か project-root。
  * 点検が通らなければ { ok: false, kind: 'guard-unverified', reason }。通れば
@@ -1257,8 +1367,8 @@ export function checkFeedbackConfig({ codexHome, fs: fsImpl = NODE_PROJECT_FS } 
  *   spawn?: Function, scheduler?: object, timeoutMs?: number, maxBytes?: number,
  *   processCwd?: () => string, realpath?: (path: string) => string,
  *   projectFs?: object, projectLayerPaths?: object, readScopeFs?: object,
- * }} options projectFs と projectLayerPaths は、フィードバックの設定の点検と設定のフォルダの点検のファイルの
- *   道具と、プロジェクトの層の外の置き場。readScopeFs は読む範囲を縛る組の確かめのファイルの道具（どれも
+ * }} options projectFs と projectLayerPaths は、フィードバックの設定の点検・書ける所を変える設定の点検・設定の
+ *   フォルダの点検のファイルの道具と、プロジェクトの層の外の置き場。readScopeFs は読む範囲を縛る組の確かめのファイルの道具（どれも
  *   試験のため。省けば本物）
  */
 export async function prepareGuardedLaunch({ args, caller, codexPath, codexHome, env, spawn, scheduler,
@@ -1276,6 +1386,10 @@ export async function prepareGuardedLaunch({ args, caller, codexPath, codexHome,
   if (workspaceDetail !== null) return Object.freeze({ ...reject(workspaceDetail), kind: ARGUMENT_REJECTED_KIND });
   const feedbackReason = checkFeedbackConfig({ codexHome, fs: projectFs });
   if (feedbackReason !== null) return unverified(feedbackReason);
+  if (built.configOverrides.some(value => DENY_ONLY_WORKSPACE_PROFILE.test(value))) {
+    const workspaceReason = checkWorkspaceConfig({ cwd, codexHome, fs: projectFs, paths: projectLayerPaths });
+    if (workspaceReason !== null) return unverified(workspaceReason);
+  }
   if (built.form === LAUNCH_FORM.interactive) {
     const projectReason = checkProjectFolders({
       cwd, codexHome, launchArgs: built.launchArgs, fs: projectFs, paths: projectLayerPaths,

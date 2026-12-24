@@ -27,7 +27,7 @@ import {
   ARGUMENT_REJECTED_KIND, CLOUD_CONFIG_CACHE_FILE, CODEX_GUARD_CHECK_MAX_STDOUT_BYTES, CODEX_GUARD_CHECK_TIMEOUT_MS,
   DEFAULT_PROJECT_ROOT_MARKERS, GUARD_CHECK_FEATURES_ARGS, GUARD_CHECK_FEATURES_WHEN_LISTED, GUARD_CHECK_MCP_ARGS, GUARD_UNVERIFIED, GUARD_UNVERIFIED_KIND,
   MANAGED_PREFERENCES_FILE, NO_DAEMON_ARG, PROJECT_CHECK_MAX_FILE_BYTES, PROJECT_LAYER_PATHS,
-  buildGuardCheckArgs, buildLaunchArgs, checkFeedbackConfig, checkProjectFolders, formatGuardUnverified,
+  buildGuardCheckArgs, buildLaunchArgs, checkFeedbackConfig, checkProjectFolders, checkWorkspaceConfig, formatGuardUnverified,
   judgeFeaturesList, judgeFeedbackConfig, judgeMcpList, launchArgsChangeProjectRoot, prepareGuardedLaunch,
   readProjectRootMarkers, resolveLaunchWorkingDirectory, runGuardCheck,
 } from '../../src/codex/account-config.js';
@@ -674,6 +674,180 @@ test('read scope rejections carry no named folder', async t => {
 
 // --- 拒否する形: 語の完全一致 ----------------------------------------------------------------
 
+// --- 拒むだけの権限の組 ------------------------------------------------------------------------
+//
+// 組は4つの -c（sandbox_mode・extends・filesystem・default_permissions）で、-s の代わりに置く。path は字の形だけを
+// 見るので、フォルダは作らない。
+
+const DENY_RO = 'claude-ro-3fa9c1d2';
+const DENY_WS = 'claude-ws-3fa9c1d2';
+const DENY_PATHS = Object.freeze(['/Users/example/.zz/auth.json', '/**/settings.local.json',
+  '/Users/example/Library/Application Support/x/*/home/auth.json*', '/Users/example/zz/key?.pem']);
+const denyFilesystem = (name, paths) =>
+  `permissions.${name}.filesystem={${paths.map(path => `"${path}" = "deny"`).join(',')}}`;
+
+// 組の4つの値。要る所だけを差し替え、null にした物は抜く。
+function denyValues(name, { paths = DENY_PATHS, ...changes } = {}) {
+  const values = {
+    mode: 'sandbox_mode="read-only"',
+    base: `permissions.${name}.extends="${name.startsWith('claude-ro-') ? ':read-only' : ':workspace'}"`,
+    filesystem: denyFilesystem(name, paths),
+    profile: `default_permissions="${name}"`,
+    ...changes,
+  };
+  return Object.values(values).filter(value => value !== null);
+}
+const asOverrides = values => values.flatMap(value => ['-c', value]);
+const denyJobArgs = (values, extra = []) =>
+  ['exec', '--skip-git-repo-check', '-c', 'model_reasoning_effort=high', '--json', ...asOverrides(values), ...extra, '-'];
+
+test('accepts the deny-only profile written out word by word', () => {
+  assertAccepted(['exec', '-c', 'sandbox_mode="read-only"', '-c', 'permissions.claude-ro-0123abcd.extends=":read-only"',
+    '-c', 'permissions.claude-ro-0123abcd.filesystem={"/Users/example/a b.json" = "deny","/**/settings.local.json" = "deny"}',
+    '-c', 'default_permissions="claude-ro-0123abcd"', '-']);
+  assertAccepted(['exec', '-c', 'sandbox_mode="read-only"', '-c', 'permissions.claude-ws-0123abcd.extends=":workspace"',
+    '-c', 'permissions.claude-ws-0123abcd.filesystem={"/Users/example/a b.json" = "deny"}',
+    '-c', 'default_permissions="claude-ws-0123abcd"', '-']);
+});
+
+test('accepts the deny-only profile for both names, with one or many paths, in any order, for exec and shim', () => {
+  const many = Array.from({ length: 30 }, (_, i) => `/Users/example/zz dir ${i}/**/auth?.json*`);
+  for (const name of [DENY_RO, DENY_WS]) {
+    for (const paths of [['/Users/example/zz.json'], DENY_PATHS, many]) {
+      const values = denyValues(name, { paths });
+      for (const order of [values, [...values].reverse(), [values[2], values[0], values[3], values[1]]]) {
+        for (const caller of Object.values(LAUNCH_CALLER)) {
+          assertAccepted(denyJobArgs(order), { caller, configOverrides: ['model_reasoning_effort=high', ...order] });
+        }
+      }
+    }
+  }
+});
+
+test('accepts the deny-only profile together with a model, --ephemeral, and the image job form', () => {
+  for (const name of [DENY_RO, DENY_WS]) {
+    const values = denyValues(name);
+    assertAccepted(denyJobArgs(values, ['-m', MODEL, '--ephemeral']));
+    assertAccepted(denyJobArgs(values, ['-c', 'features.image_generation=true', '--image', IMAGE_REF, '--image', 'zz dir/b.webp', '--']),
+      { configOverrides: ['model_reasoning_effort=high', ...values, 'features.image_generation=true'] });
+  }
+});
+
+test('rejects the deny-only profile when any of the four is missing', () => {
+  for (const name of [DENY_RO, DENY_WS]) {
+    const values = denyValues(name);
+    for (let bits = 1; bits < 15; bits += 1) {
+      assertRejected(denyJobArgs(values.filter((_, i) => bits & (1 << i))), R.denyOnlyIncomplete);
+    }
+  }
+});
+
+test('rejects the deny-only profile when the names differ', () => {
+  const other = denyValues('claude-ro-00000000');
+  const values = denyValues(DENY_RO);
+  for (const i of [1, 2, 3]) {
+    assertRejected(denyJobArgs(values.map((value, at) => (at === i ? other[i] : value))), R.denyOnlyMismatch);
+  }
+  // 16進8桁が同じでも、ro と ws は違う名。
+  const ws = denyValues(DENY_WS);
+  for (const i of [1, 2, 3]) {
+    assertRejected(denyJobArgs(values.map((value, at) => (at === i ? ws[i] : value))), R.denyOnlyMismatch);
+  }
+});
+
+test('rejects the deny-only profile with -s, with the read scope pair, or with a key given twice', async t => {
+  const { read } = await scopeFolders(t);
+  for (const name of [DENY_RO, DENY_WS]) {
+    const values = denyValues(name);
+    for (const sandbox of ALLOWED_SANDBOX_VALUES) {
+      assertRejected(denyJobArgs(values, ['-s', sandbox]), R.denyOnlyWithSandbox);
+    }
+    for (const value of values) assertRejected(denyJobArgs(values, ['-c', value]), R.duplicate);
+    assertRejected(denyJobArgs(values, ['-c', denyFilesystem('claude-ro-00000000', ['/zz'])]), R.duplicate);
+    assertRejected(denyJobArgs(values, ['-c', scopeProfile()]), R.duplicate);
+    assertRejected(denyJobArgs(values, ['-c', scopeFilesystem([read])]), R.denyOnlyWithReadScope);
+    for (const value of values.slice(0, 3)) {
+      assertRejected(scopedJobArgs([read], { extra: ['-c', value] }), R.denyOnlyWithReadScope);
+    }
+    assertRejected(denyJobArgs(denyValues(name, { profile: scopeProfile() })), R.denyOnlyWithReadScope);
+    assertRejected(denyJobArgs(denyValues(name, { paths: ['/zz', '/zz'] })), R.duplicate);
+  }
+});
+
+test('rejects deny-only profile values outside the allowed shape', () => {
+  const table = body => ({ filesystem: `permissions.${DENY_WS}.filesystem=${body}` });
+  const withPath = path => ({ filesystem: denyFilesystem(DENY_WS, ['/ok', path]) });
+  // [名前, 差し替え, 細目]
+  const cases = [
+    ['a writable sandbox mode', { mode: 'sandbox_mode="workspace-write"' }, R.valueShape],
+    ['full access', { mode: 'sandbox_mode="danger-full-access"' }, R.valueShape],
+    ['a sandbox mode without quotes', { mode: 'sandbox_mode=read-only' }, R.valueShape],
+    ['a ws name on the read-only base', { base: `permissions.${DENY_WS}.extends=":read-only"` }, R.valueShape],
+    ['an ro name on the workspace base', { base: `permissions.${DENY_RO}.extends=":workspace"` }, R.valueShape],
+    ['the full access base', { base: `permissions.${DENY_WS}.extends=":danger-full-access"` }, R.valueShape],
+    ['another profile as the base', { base: `permissions.${DENY_WS}.extends="zz"` }, R.valueShape],
+    ['a built-in profile', { profile: 'default_permissions=":workspace"' }, R.valueShape],
+    ['an uppercase id in the profile', { profile: 'default_permissions="claude-ws-3FA9C1D2"' }, R.valueShape],
+    ['a long id in the profile', { profile: 'default_permissions="claude-ws-3fa9c1d20"' }, R.valueShape],
+    ['another name in the profile', { profile: 'default_permissions="claude-rw-3fa9c1d2"' }, R.valueShape],
+    ['an uppercase id in the base key', { base: 'permissions.claude-ws-3FA9C1D2.extends=":workspace"' }, R.configKey],
+    ['a short id in the filesystem key', { filesystem: 'permissions.claude-ws-3fa9c1d.filesystem={"/zz" = "deny"}' }, R.configKey],
+    ['a network key', { base: `permissions.${DENY_WS}.network={"enabled"=true}` }, R.configKey],
+    ['the whole table at once', { base: `permissions.${DENY_WS}={"extends"=":workspace"}` }, R.configKey],
+    ['a single path key', { filesystem: `permissions.${DENY_WS}.filesystem."/zz"="write"` }, R.configKey],
+    ['an empty table', table('{}'), R.valueShape],
+    ['a read entry', table('{"/zz" = "read"}'), R.valueShape],
+    ['a write entry after a deny entry', table('{"/zz" = "deny","/yy" = "write"}'), R.valueShape],
+    ['a write entry before a deny entry', table('{"/yy" = "write","/zz" = "deny"}'), R.valueShape],
+    ['the old word for deny', table('{"/zz" = "none"}'), R.valueShape],
+    ['no spaces around =', table('{"/zz"="deny"}'), R.valueShape],
+    ['two spaces around =', table('{"/zz"  = "deny"}'), R.valueShape],
+    ['a space after the comma', table('{"/zz" = "deny", "/yy" = "deny"}'), R.valueShape],
+    ['a trailing comma', table('{"/zz" = "deny",}'), R.valueShape],
+    ['a trailing space', table('{"/zz" = "deny"} '), R.valueShape],
+    ['a trailing newline', table('{"/zz" = "deny"}\n'), R.valueShape],
+    ['words after the table', table('{"/zz" = "deny"},x={"/yy" = "deny"}'), R.valueShape],
+    ['a nested table', table('{"/zz" = {"." = "deny"}}'), R.valueShape],
+    ['a nested workspace table', table('{"/zz" = "deny",":workspace_roots" = {"." = "write"}}'), R.valueShape],
+    ['a literal string path', table("{'/zz' = \"deny\"}"), R.valueShape],
+    ...[':root', ':minimal', ':tmpdir', ':slash_tmp', ':workspace_roots', '~/zz', 'zz/a', './zz', '*', '**/zz', ' /zz', '']
+      .map(path => [`the path ${JSON.stringify(path)}`, withPath(path), R.valueShape]),
+    ...['/zz"a', '/zz\\a', '/zz\ta', '/zz\na', '/zz\ra', '/zz\0a', '/zz\x1ba', '/zz\x7fa']
+      .map(path => [`the path ${JSON.stringify(path)}`, withPath(path), R.valueShape]),
+  ];
+  assertAccepted(denyJobArgs(denyValues(DENY_WS)));
+  for (const [name, changes, detail] of cases) {
+    const result = matchLaunchForm(denyJobArgs(denyValues(DENY_WS, changes)));
+    assert.equal(result.ok, false, name);
+    assert.equal(result.detail, detail, name);
+  }
+});
+
+test('deny-only profile rejections carry no path or name', () => {
+  for (const values of [denyValues(DENY_WS).slice(1), denyValues(DENY_WS, { filesystem: denyFilesystem(DENY_WS, ['zz-marker']) })]) {
+    const text = JSON.stringify(matchLaunchForm(denyJobArgs(values)));
+    assert.ok(!/example|zz-marker|3fa9c1d2/.test(text), text);
+  }
+});
+
+test('matching a very long deny-only filesystem value stays fast, whether it matches or not', () => {
+  const long = Array.from({ length: 20_000 }, (_, i) => `/zz/${i}/** * ? /auth.json*`);
+  const good = denyFilesystem(DENY_WS, long);
+  const bad = [
+    good.slice(0, -1), // 閉じの } が無い
+    `${good.slice(0, -1)},}`,
+    denyFilesystem(DENY_WS, [`/${' *'.repeat(300_000)}\n`]), // 1つの長い path の末尾だけが合わない
+    `permissions.${DENY_WS}.filesystem={"/${'a'.repeat(600_000)}`,
+  ];
+  const started = process.hrtime.bigint();
+  assertAccepted(denyJobArgs(denyValues(DENY_WS, { filesystem: good })));
+  for (const filesystem of bad) {
+    assert.equal(matchLaunchForm(denyJobArgs(denyValues(DENY_WS, { filesystem }))).detail, R.valueShape);
+  }
+  // 長さの2乗の手間なら数分かかる長さなので、混んだ機械でも余る上限にする。
+  assert.ok(Number(process.hrtime.bigint() - started) / 1e9 < 5);
+});
+
 test('matches each word exactly, including whitespace, quotes, and case', () => {
   assertRejected(['exec', '--json', ' -'], R.stdinMarker);
   assertRejected(['exec', '--JSON', '-'], R.unknownWord);
@@ -710,9 +884,10 @@ test('rejects input that is not a list of words', () => {
 
 // --- 表と拒否の行 ----------------------------------------------------------------------------
 
-test('the pass-through key table has exactly the four keys a tool that launches Codex CLI jobs passes', () => {
+test('the pass-through key table has exactly the keys tools that launch Codex CLI jobs pass', () => {
   assert.deepEqual(ALLOWED_CONFIG_OVERRIDES.map(entry => entry.key), [
     'model_reasoning_effort', 'features.image_generation', 'default_permissions', 'permissions.cjob-ro-<id>.filesystem',
+    'sandbox_mode', 'permissions.<name>.extends', 'permissions.<name>.filesystem',
   ]);
   assert.deepEqual([...ALLOWED_SANDBOX_VALUES], ['read-only', 'workspace-write']);
   assert.deepEqual([...READ_SCOPE_DENIED_HOME_FOLDERS],
@@ -1186,6 +1361,118 @@ test('a read scope job passes the guard check with its -c values after the first
   assert.ok(!result.launch.args.includes('-s'));
 });
 
+for (const name of [DENY_RO, DENY_WS]) {
+  test(`a deny-only profile job (${name}) passes the guard check and reaches the launch unchanged after the first layer`, async t => {
+    const h = await guardHarness(t);
+    const values = denyValues(name);
+    const args = denyJobArgs(values, ['-c', 'features.image_generation=true', '--image', IMAGE_REF, '--']);
+    const result = await h.run(args);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual([...result.launch.args], [...FIRST_LAYER_ARGS, ...args]);
+    assert.ok(!result.launch.args.includes('-s'));
+    const overrides = ['-c', 'model_reasoning_effort=high', ...asOverrides(values), '-c', 'features.image_generation=true'];
+    assert.deepEqual(h.isolation.spawnCalls.map(call => call.args), [
+      [...FIRST_LAYER_ARGS, ...overrides, ...GUARD_CHECK_FEATURES_ARGS],
+      [...FIRST_LAYER_ARGS, ...overrides, ...GUARD_CHECK_MCP_ARGS],
+    ]);
+  });
+}
+
+// --- 書ける所を変える設定の点検（claude-ws の組だけ） --------------------------------------------
+
+const WORKSPACE_WRITE_CONFIGS = [
+  ['removes /tmp', '[sandbox_workspace_write]\nexclude_slash_tmp = true\n'],
+  ['removes TMPDIR', '[sandbox_workspace_write]\nexclude_tmpdir_env_var = true\n'],
+  ['adds a writable folder', '[sandbox_workspace_write]\nwritable_roots = ["/zz"]\n'],
+  ['allows the network', 'sandbox_workspace_write.network_access = true\n'],
+  ['appears only in a comment', '# sandbox_workspace_write\n'],
+];
+const denyWsArgs = () => denyJobArgs(denyValues(DENY_WS));
+
+test('a claude-ws job stops with workspace-config before any check when a settings file mentions sandbox_workspace_write', async t => {
+  const h = await guardHarness(t);
+  const layers = testLayerPaths(h.isolation.root);
+  const account = join(h.codexHome, 'config.toml');
+  const files = [account, layers.systemConfig, layers.managedConfig,
+    join(h.realWorkDir, '.codex', 'config.toml'), join(h.isolation.root, '.codex', 'config.toml')];
+  for (const path of files) {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    for (const [name, text] of WORKSPACE_WRITE_CONFIGS) {
+      // 口座の config.toml は login が書く全文に足す（一番上の階層の鍵と注記は頭に、表は末尾に）。
+      const own = text.startsWith('[') ? `${ACCOUNT_CONFIG_TOML}\n${text}` : `${text}${ACCOUNT_CONFIG_TOML}`;
+      await writeFile(path, path === account ? own : text, { mode: 0o600 });
+      assertUnverified(await h.run(denyWsArgs()), GUARD_UNVERIFIED.workspaceConfig);
+      assert.equal(h.isolation.spawnCalls.length, 0, `${name}: ${path}`);
+    }
+    // 関わりの無い設定は通る。
+    await writeFile(path, path === account ? ACCOUNT_CONFIG_TOML : 'model = "zz"\n', { mode: 0o600 });
+    assert.equal((await h.run(denyWsArgs())).ok, true, path);
+    h.isolation.spawnCalls.length = 0;
+  }
+});
+
+test('a claude-ro job, -s, and the read scope pair are not stopped by sandbox_workspace_write settings', async t => {
+  const h = await guardHarness(t);
+  const read = join(h.isolation.root, 'zz-read', 'map');
+  await mkdir(read, { recursive: true, mode: 0o700 });
+  await mkdir(join(h.realWorkDir, '.codex'), { mode: 0o700 });
+  await writeFile(join(h.realWorkDir, '.codex', 'config.toml'), WORKSPACE_WRITE_CONFIGS[0][1], { mode: 0o600 });
+  await h.setAccountConfig(`${ACCOUNT_CONFIG_TOML}\n${WORKSPACE_WRITE_CONFIGS[0][1]}`);
+  for (const args of [denyJobArgs(denyValues(DENY_RO)), REVIEW_ARGS, IMAGE_ARGS, scopedJobArgs([read])]) {
+    const result = await h.run(args);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual([...result.launch.args], [...FIRST_LAYER_ARGS, ...args]);
+  }
+  assertUnverified(await h.run(denyWsArgs()), GUARD_UNVERIFIED.workspaceConfig);
+});
+
+test('the workspace config check passes missing files and stops when a file or the project root cannot be determined', async t => {
+  const h = await projectHarness(t);
+  const sub = await h.dir(h.project, 'sub');
+  const check = (fsOptions, extra) =>
+    checkWorkspaceConfig({ cwd: sub, codexHome: h.codexHome, fs: confinedProjectFs(h.root, fsOptions), paths: h.paths, ...extra });
+  const stop = GUARD_UNVERIFIED.workspaceConfig;
+  assert.equal(check(), null, 'no settings files besides the one login writes');
+  const projectConfig = join(await h.dir(h.project, '.codex'), 'config.toml');
+  assert.equal(check(), null, 'a .codex folder without config.toml');
+  await writeFile(projectConfig, 'model = "zz"\n', { mode: 0o600 });
+  assert.equal(check(), null);
+  for (const method of ['stat', 'readFile']) {
+    assert.equal(check({ fail: { [method]: path => (path === projectConfig ? 'EACCES' : null) } }), stop, method);
+  }
+  await writeFile(projectConfig, `#${'z'.repeat(PROJECT_CHECK_MAX_FILE_BYTES)}`, { mode: 0o600 });
+  assert.equal(check(), stop, 'too large');
+  await writeFile(projectConfig, '["sandbox_workspace_writ\\u0065"]\nexclude_slash_tmp = true\n', { mode: 0o600 });
+  assert.equal(check(), stop, 'an escaped name');
+  await rm(projectConfig);
+  await h.dir(projectConfig);
+  assert.equal(check(), stop, 'not a file');
+  await rm(projectConfig, { recursive: true });
+  // 根より上の .codex は、Codex が読まないので見ない。
+  await h.dir(h.root, '.codex');
+  await writeFile(join(h.root, '.codex', 'config.toml'), WORKSPACE_WRITE_CONFIGS[0][1], { mode: 0o600 });
+  assert.equal(check(), null, 'above the project root');
+  // 中身を字で照らせない層と、根を決められない設定。
+  await writeFile(join(h.codexHome, CLOUD_CONFIG_CACHE_FILE), '{}', { mode: 0o600 });
+  assert.equal(check(), stop, 'cloud settings cache');
+  await rm(join(h.codexHome, CLOUD_CONFIG_CACHE_FILE));
+  await h.dir(h.paths.managedPreferencesDir);
+  await writeFile(join(h.paths.managedPreferencesDir, MANAGED_PREFERENCES_FILE), '', { mode: 0o600 });
+  assert.equal(check(), stop, 'managed preferences');
+  await rm(join(h.paths.managedPreferencesDir, MANAGED_PREFERENCES_FILE));
+  await h.setAccountConfig(`profile = "zz"\n${ACCOUNT_CONFIG_TOML}`);
+  assert.equal(check(), stop, 'a profile');
+  await rm(join(h.codexHome, 'config.toml'));
+  assert.equal(check(), null, 'a missing account config.toml is left to the feedback check');
+  assert.equal(check({}, { cwd: 'zz' }), stop, 'a relative folder');
+});
+
+test('a deny-only profile job does not check the working directory against the denied places, like -s', async t => {
+  const h = await guardHarness(t);
+  const result = await h.run(denyJobArgs(denyValues(DENY_WS)), { processCwd: () => homedir(), realpath: path => path });
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
 test('a read scope job naming the root of the account folders is refused before any check starts', async t => {
   const h = await guardHarness(t);
   for (const denied of [dirname(h.codexHome), h.codexHome]) {
@@ -1413,11 +1700,11 @@ test('every guard check reason word can be produced', () => {
   // フィードバックの設定の点検の止まり方の表（下の FEEDBACK_UNVERIFIED_TEXTS）も合わせる。
   const produced = new Set([...GUARD_STOP_CASES.map(entry => entry[2]),
     ...PROJECT_ROOT_CASES.map(() => GUARD_UNVERIFIED.projectRoot), GUARD_UNVERIFIED.projectConfig,
-    ...FEEDBACK_UNVERIFIED_TEXTS.map(([, text]) => judgeFeedbackConfig(text))]);
+    ...FEEDBACK_UNVERIFIED_TEXTS.map(([, text]) => judgeFeedbackConfig(text)), checkWorkspaceConfig({ cwd: 'zz', codexHome: 'zz' })]);
   assert.deepEqual([...produced].sort(), Object.values(GUARD_UNVERIFIED).sort());
   assert.deepEqual(Object.values(GUARD_UNVERIFIED).sort(),
     ['exit', 'feature-enabled', 'feedback', 'mcp-present', 'output-format', 'project-config', 'project-root', 'timeout',
-      'too-large']);
+      'too-large', 'workspace-config']);
 });
 
 test('the guard check reads standard output up to exactly the limit', async t => {

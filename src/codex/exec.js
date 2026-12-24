@@ -27,6 +27,9 @@
 //      codex を起動せずにフィードバックの設定の点検を行い、
 //      選んだ口座のフォルダの config.toml に、[feedback] の表の `enabled = false` が決まった形で無い
 //      （読めないときを含む）と、`guard unverified (feedback)` で止まる。
+//      型1で、名が claude-ws- の拒むだけの権限の組があるときは、続けて codex を起動せずに書ける所を変える設定の
+//      点検を行い、Codex が読む設定のファイルに `sandbox_workspace_write` の字が在るか、無いと確かめられなければ、
+//      `guard unverified (workspace-config)` で止まる。
 //      型2（引数の無い対話）では、続けて codex を起動せずに設定のフォルダの点検を行い、作業フォルダから
 //      根までに `.codex` が在るか、根を Codex と同じに決められなければ、同じ1行で止まる。
 //   7. 起動。stdio は受け継ぎ（exec 自身は標準出力に何も書かない）。子が生きている間だけ、4つの
@@ -38,7 +41,9 @@
 // メールアドレス）を入れない。拒否の終了コードは 1、使い方の誤りは 2。
 //
 // 資格情報は読むだけで書かない。rollout（口座のフォルダの sessions の下）は探しも読みもしない。
-// ~/.codex の中は開かない（設定の検証がパスの情報を見るだけ）。
+// ~/.codex の中は開かない（設定の検証がパスの情報を見るだけ）。ただし、claude-ws- の組で、作業フォルダから
+// 根までに ~/.codex が入るとき（根がホームのフォルダかそれより上のときなど）は、書ける所を変える設定の点検が
+// その config.toml を読む。
 //
 // 常駐があるとき（consultDaemonSelect）:
 //   - 制御トークンのファイルを読み、設定の daemon.port のループバックへ POST /internal/select を1回送る
@@ -610,8 +615,9 @@ export function launchAndRelay(launch, { spawn = spawnChild, signals = processSi
  *   processCwd?: () => string, realpath?: (path: string) => string, scheduler?: object,
  *   projectFs?: object, projectLayerPaths?: object,
  * }} [deps] 差し替えの部品（テストのため）。省いたものは本物を使う。request と readControlToken は、
- *   consultDaemon を省いたときの consultDaemonSelect へ渡す。projectFs と projectLayerPaths は、型2 の設定の
- *   フォルダの点検のファイルの道具と、プロジェクトの層の外の置き場（MDM の設定のファイルの置き場を含む）。
+ *   consultDaemon を省いたときの consultDaemonSelect へ渡す。projectFs と projectLayerPaths は、
+ *   フィードバックの設定の点検・書ける所を変える設定の点検・型2 の設定のフォルダの点検のファイルの道具と、
+ *   プロジェクトの層の外の置き場（MDM の設定のファイルの置き場を含む）。
  * @returns {Promise<number>} 終了コード
  */
 export async function runExec(argv = [], io = {}, deps = {}) {
