@@ -1370,7 +1370,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
 - **フィードバックの送信を止める理由**：Codex のフィードバックの送信（`/feedback` などで、ログや会話の記録を OpenAI へ送る機能）も、`~/.codex` に置いた設定が口座のセッションでは効かないので、口座の側で `feedback.enabled` を `false` にする指定を付けています（第1層と第2層）。`feedback.enabled` は、信頼済みの作業フォルダの設定（`.codex/config.toml`）でも変えられ、その値は口座のフォルダの `config.toml` の値より強く効きます。exec を通る起動では、プロジェクトの設定より強く効く起動の指定（第1層の `-c`）でも付けて、この道を塞ぎます。
 - **ブラウザの操作と画面の操作の機能を `false` にする理由**：Codex のブラウザの操作と画面の操作に関わる5つの機能（`browser_use`・`browser_use_external`・`browser_use_full_cdp_access`・`computer_use`・`in_app_browser`）を、第1層の `-c` で `false` にしています。第2層（口座のフォルダの `config.toml`）には書かないので、exec を通らない起動には付きません。これらはデスクトップのアプリ向けの機能で、CLI でこの種の道具が出る道はプラグインの MCP サーバです。その道は、`plugins` を `false` にする指定と、下の「起動ごとの点検」の MCP サーバが0件の確かめで止めています。Codex CLI の版によっては、これらの機能が無いことがあります。`--disable` は知らない機能の名前を渡すと起動を断りますが、`-c` の知らない機能のキーは警告を出して無視されるので、`-c` で付けています。
 - **起動の型**：exec が口座を選んで起動するのは、次の3つの並びだけです。語ごとの完全一致で照らし、どれにも当たらなければ `argument rejected (form)` の1行で止まります（値は出しません）。
-  1. 非対話の `exec`：最初の語が `exec`、最後の語が単独の `-`（文章を標準入力から読む。1回だけ）。その間に置けるのは、`-s`（`read-only` か `workspace-write`）・`--skip-git-repo-check`・`--json`・`--ephemeral`・`-m <モデルの名前>`・`-c model_reasoning_effort=<英小文字>`・`-c features.image_generation=true`・下の読む範囲を縛る組・`--image <ファイル>`・`--`（最後の `-` の直前に1回。`--image` があるときは必須）です。順は問いません。`--image` のほかは、それぞれ1回までです。
+  1. 非対話の `exec`：最初の語が `exec`、最後の語が単独の `-`（文章を標準入力から読む。1回だけ）。その間に置けるのは、`-s`（`read-only` か `workspace-write`）・`--skip-git-repo-check`・`--json`・`--ephemeral`・`-m <モデルの名前>`・`-c model_reasoning_effort=<英小文字>`・`-c features.image_generation=true`・下の読む範囲を縛る組・下の拒むだけの権限の組・`--image <ファイル>`・`--`（最後の `-` の直前に1回。`--image` があるときは必須）です。順は問いません。`--image` のほかは、それぞれ1回までです。
      - 読む範囲を縛る組：Codex に読ませる範囲を名指しのフォルダと作業フォルダだけに縛るための、次の2つの `-c` です。`<id>` は小文字の16進8桁で、2つで同じ値にします（ジョブごとに変えてかまいません。名の形が決まっているので、組込みの権限の名は指せません）。2つは必ず組で置き、片方だけ・`<id>` が違う・`-s` と一緒、のどれも拒否します。
 
        ```text
@@ -1387,6 +1387,20 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
        上の2つ目までの決まりは、字だけでなく実体（装置と i-node）でも照らします。名指しのフォルダの実体がホームかその上のフォルダの実体と同じとき、名指しのフォルダかその祖先の実体が置き場の実体と同じとき（置き場かその下）、名指しのフォルダの実体が置き場の上のフォルダの実体と同じときに断るので、別の字で同じフォルダを指す道（別名）も断ります（ホームの下のほかのフォルダは、別名でも通ります）。実体が求められないときも断ります。
 
        表の最後の `":workspace_roots"={"."="read"}` により、Codex を起動する作業フォルダ（exec を実行したフォルダの実パス）も読める範囲に入ります。そのため、この組があるときは、作業フォルダも上と同じ3つの決まり（実体での照らし合わせも含みます）で照らし、当たれば `codex` を起動せずに `argument rejected (form)` の1行で止まります。この組が無い起動では、作業フォルダをこの決まりで照らしません。
+     - 拒むだけの権限の組：`-s` と同じ書ける所のまま、名指しのファイルだけを Codex に読ませないための、次の4つの `-c` です。`-s` の代わりに置きます。名指しのファイルは、作業フォルダの中に在っても、書くことも名を変えることもできなくなります。書ける所と網への接続が `-s` と同じことは、macOS の Codex CLI 0.179.0 の `codex sandbox` で確かめました。
+
+       ```text
+       -c sandbox_mode="read-only"
+       -c permissions.<name>.extends=":read-only"
+       -c permissions.<name>.filesystem={"/path/to/auth.json" = "deny","/**/settings.local.json" = "deny"}
+       -c default_permissions="<name>"
+       ```
+
+       `permissions.` の後ろと `default_permissions` の `<name>` は、`-s read-only` の代わりなら `claude-ro-` と小文字の16進8桁で、`extends` は `":read-only"` です。`-s workspace-write` の代わりなら `claude-ws-` と小文字の16進8桁で、`extends` は `":workspace"` です。`sandbox_mode` は、どちらでも `"read-only"` です。順は問いません。4つのどれかが欠ける・名が違う・名と `extends` の組合せが違う・同じキーが2つある・`-s` と一緒・読む範囲を縛る組と混ざる、のどれも拒否します。
+
+       `filesystem` の表に並べられるのは、`/` で始まる path の `"deny"` だけで、1つ以上並べます（同じ path は1回まで）。`=` の前後は空白1つ、区切りは空白の無い `,` で、末尾のカンマは置けません。path には `*`・`**`・`?`・空白を含められますが、`"`・`\`・制御文字は含められません。`"read"`・`"write"`・`:root` などの特別な名・入れ子の表は拒否します。この組は範囲を狭めるだけなので、path が在るか、どこを指すかは照らしません（書き間違えた path は、何も拒まないまま通ります）。作業フォルダも、`-s` の起動と同じく照らしません。
+
+       口座のフォルダの `config.toml` に `[sandbox_workspace_write]`（網への接続や書ける所を足す設定）を手で足している場合、その設定は `-s workspace-write` には効きますが、この組には効きません（login が作る `config.toml` には、この設定はありません）。
   2. 引数の無い対話：語が1つも無い並び。
   3. 版の表示：`--version` の1語。
   - そのため、`resume`・`fork`（過去の会話の再開）・`review`・`login`・`-C`・最初の文章を付けた対話などは、exec では使えません。**口座で始めた会話は、exec では再開できません**（会話の記録は、その口座のフォルダに残ります）。
@@ -2940,7 +2954,7 @@ Codex launched with an account folder as `CODEX_HOME` normally does not read the
 - **Why feedback uploads are turned off:** for Codex's feedback uploads (sending logs and conversation records to OpenAI, for example with `/feedback`) too, settings placed in `~/.codex` do not apply in an account session, so the account side adds settings that set `feedback.enabled` to `false` (the first and second layers). `feedback.enabled` can also be changed in a trusted working folder's settings (`.codex/config.toml`), and that value takes precedence over the value in the account folder's `config.toml`. For launches through `exec`, the setting is also added as a launch option that takes precedence over project settings (the first layer's `-c`), which closes that path.
 - **Why the browser and computer use features are set to `false`:** the first layer's `-c` sets Codex's five features for operating a browser or the screen (`browser_use`, `browser_use_external`, `browser_use_full_cdp_access`, `computer_use` and `in_app_browser`) to `false`. They are not written to the second layer (the account folder's `config.toml`), so launches that do not go through `exec` do not get them. These features are for the desktop app; in the CLI, tools of this kind come through a plugin's MCP servers, and that path is closed by setting `plugins` to `false` and by the "Guard check on every launch" below requiring no MCP servers. Some Codex CLI versions may not have these features. `--disable` refuses to start when given a feature name it does not know, whereas an unknown feature key in `-c` is ignored with a warning, so they are added with `-c`.
 - **Launch forms:** `exec` selects an account and launches only for the following three argument lists. Each word must match exactly; anything else stops with the one line `argument rejected (form)` (no values are printed).
-  1. Non-interactive `exec`: the first word is `exec` and the last word is a lone `-` (the prompt is read from standard input; only once). Between them only these may appear: `-s` (`read-only` or `workspace-write`), `--skip-git-repo-check`, `--json`, `--ephemeral`, `-m <model name>`, `-c model_reasoning_effort=<lowercase letters>`, `-c features.image_generation=true`, the read scope pair below, `--image <file>`, and `--` (once, right before the last `-`; required when `--image` is present). Order does not matter. Each may appear at most once, except `--image`.
+  1. Non-interactive `exec`: the first word is `exec` and the last word is a lone `-` (the prompt is read from standard input; only once). Between them only these may appear: `-s` (`read-only` or `workspace-write`), `--skip-git-repo-check`, `--json`, `--ephemeral`, `-m <model name>`, `-c model_reasoning_effort=<lowercase letters>`, `-c features.image_generation=true`, the read scope pair below, the deny-only profile below, `--image <file>`, and `--` (once, right before the last `-`; required when `--image` is present). Order does not matter. Each may appear at most once, except `--image`.
      - Read scope pair: the following two `-c` options, which limit what Codex may read to named folders and the working folder. `<id>` is eight lowercase hexadecimal digits and must be the same in both (it may change for each job; because the name has a fixed shape, it cannot point to a built-in permission profile). The two must be given together; only one of them, different `<id>` values, or either of them together with `-s` is refused.
 
        ```text
@@ -2957,6 +2971,20 @@ Codex launched with an account folder as `CODEX_HOME` normally does not read the
        The first two rules are checked not only by the written path but also by identity (device and inode): a folder is refused when its identity matches the home folder or a folder above it, when the identity of the folder or one of its ancestors matches a place (the place or a folder inside it), or when its identity matches a folder above a place. This also refuses aliases that reach the same folder under a different spelling. A folder whose identity cannot be read is refused as well.
 
        Because the table always ends with `":workspace_roots"={"."="read"}`, the working folder where Codex starts (the real path of the folder where `exec` runs) can also be read. So when the pair is given, the working folder is checked against the same three rules (including the identity check), and if any applies, `exec` stops with the one line `argument rejected (form)` without starting `codex`. Launches without the pair do not check the working folder against these rules.
+     - Deny-only profile: the following four `-c` options, which keep the same writable places as `-s` and only stop Codex from reading the named files. They are given instead of `-s`. A named file cannot be written or renamed either, even inside the working folder. That the writable places and network access match `-s` was checked with `codex sandbox` of Codex CLI 0.179.0 on macOS.
+
+       ```text
+       -c sandbox_mode="read-only"
+       -c permissions.<name>.extends=":read-only"
+       -c permissions.<name>.filesystem={"/path/to/auth.json" = "deny","/**/settings.local.json" = "deny"}
+       -c default_permissions="<name>"
+       ```
+
+       The `<name>` after `permissions.` and in `default_permissions` is `claude-ro-` plus eight lowercase hexadecimal digits with `extends` set to `":read-only"` in place of `-s read-only`, or `claude-ws-` plus eight lowercase hexadecimal digits with `extends` set to `":workspace"` in place of `-s workspace-write`. `sandbox_mode` is `"read-only"` in both cases. Order does not matter. It is refused when any of the four is missing, the names differ, the name and `extends` do not go together, a key appears twice, `-s` is also given, or it is mixed with the read scope pair.
+
+       The `filesystem` table may contain only `"deny"` for paths starting with `/`, at least one (each path at most once), with one space on each side of `=`, a `,` without a space between entries, and no trailing comma. A path may contain `*`, `**`, `?` and spaces, but not `"`, `\` or control characters. `"read"`, `"write"`, special names such as `:root`, and nested tables are refused. Because the profile only narrows access, `exec` does not check whether a path exists or where it points (a mistyped path is accepted and denies nothing). The working folder is not checked either, as with `-s`.
+
+       If you added `[sandbox_workspace_write]` (settings that add network access or writable places) by hand to the account folder's `config.toml`, it applies to `-s workspace-write` but not to this profile (the `config.toml` that login makes does not have it).
   2. Interactive session with no arguments: an empty list.
   3. Version: the single word `--version`.
   - As a result, `resume` and `fork` (continuing a past conversation), `review`, `login`, `-C`, an interactive session with a first prompt, and so on cannot be used through `exec`. **A conversation started with an account cannot be resumed through `exec`** (its record stays in that account folder).

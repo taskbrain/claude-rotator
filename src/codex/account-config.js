@@ -26,6 +26,11 @@
 //           （それ自身・その下・その上でない）ものだけにする（ホームの下のほかのフォルダは通す）。重なりは
 //           字と、実体（装置と i-node。祖先も含む）の両方で照らす。表は作業フォルダも読ませるので、
 //           この組があるときは、作業フォルダの実パスも同じ置き場の決まりで照らす（prepareGuardedLaunch）。
+//           表のうち拒むだけの権限の組（sandbox_mode・default_permissions・permissions.<名>.extends・
+//           permissions.<名>.filesystem の4つ。名は claude-ro-<16進8桁> か claude-ws-<16進8桁>）は、-s の
+//           代わりに、組込みの権限（:read-only か :workspace）を名指しのファイルの "deny" だけで狭めるもの。
+//           4つがそろい、名が同じときだけ通し、-s とも上の組とも一緒に置けない。"deny" の path は、広げる
+//           ことが無いので、字の形だけを見て、在るか・どこを指すかは照らさない。
 //       型2 引数の無い対話（exec と shim）: 語が1つも無い並び。
 //       型3 版の表示（exec だけ）: `--version` の1語。shim は口座を選ばずに素通しにする。
 //     型を足す・変えるときは、要る呼出し元と理由を書いて、レビューを通してから変える。
@@ -145,6 +150,25 @@ const READ_SCOPE_FILESYSTEM_PATTERN = new RegExp(
 const READ_SCOPE_ROOT_ENTRY = /"(\/[^"\\\x00-\x1f\x7f]*)"="read", /g;
 
 /**
+ * 拒むだけの権限の組の extends の形。名の ro・ws と、広げる元の組込みの権限の組合せを2通りに固定する。
+ * 捕まえる組は名（どちらか一方だけが入る）。
+ */
+const DENY_ONLY_EXTENDS_PATTERN = new RegExp(
+  '^permissions\\.(?:(claude-ro-[0-9a-f]{8})\\.extends=":read-only"|(claude-ws-[0-9a-f]{8})\\.extends=":workspace")$',
+);
+/**
+ * 拒むだけの権限の組の filesystem の表の形。`/` で始まる path の "deny" だけを1件以上並べる（区切りは空白の無い
+ * `,`、末尾のカンマなし）。path は `*`・`?`・空白を含んでよく、引用符・バックスラッシュ・制御文字は含めない。
+ * 引用符が path の終わりを1通りに決めるので、照合の手間は長さに比例する。捕まえる組は名と、path の並び。
+ */
+const DENY_ONLY_ENTRY = '"\\/[^"\\\\\\x00-\\x1f\\x7f]*" = "deny"';
+const DENY_ONLY_FILESYSTEM_PATTERN = new RegExp(
+  `^permissions\\.(claude-(?:ro|ws)-[0-9a-f]{8})\\.filesystem=\\{(${DENY_ONLY_ENTRY}(?:,${DENY_ONLY_ENTRY})*)\\}$`,
+);
+/** 拒むだけの権限の組の filesystem の表から、path を1つずつ取り出す形。 */
+const DENY_ONLY_PATH = /"(\/[^"]*)" = "deny"/g;
+
+/**
  * 通すキーの表（型1の -c の値）。値の語が keyPattern に合えばその項目と照らし、語の全体が pattern に
  * 合うときだけ通す。key は項目ごとに固定の名で、1回までの確かめと README の照らし合わせに使う。
  * -c と値は別の語。
@@ -153,9 +177,17 @@ const READ_SCOPE_ROOT_ENTRY = /"(\/[^"\\\x00-\x1f\x7f]*)"="read", /g;
  *   - default_permissions と permissions.cjob-ro-<16進8桁>.filesystem: 同じツールが、Codex に読ませる範囲を
  *     名指しのフォルダと作業フォルダだけに縛るジョブで、組で渡す（名は `cjob-ro-` と小文字の16進8桁で、ジョブごとに変わる。
  *     組込みの名を指せない）。組・8桁の一致・-s を置かないこと・名指しのフォルダの確かめは、照合の側で行う。
+ *   - sandbox_mode・default_permissions・permissions.<名>.extends・permissions.<名>.filesystem: 同じ種類のほかの
+ *     ツールが、-s と同じ書ける所のまま名指しのファイルだけを読ませないジョブで、4つの組で渡す（名は
+ *     claude-ro-<16進8桁> か claude-ws-<16進8桁>）。sandbox_mode は、書く形でも "read-only" だけ（権限の組を
+ *     知らない版の Codex CLI では、これが効いて狭い側に倒れる）。組・名の一致・-s を置かないことは、照合の側で見る。
+ * default_permissions の pattern の捕まえる組は、1つ目が cjob-ro の16進8桁、2つ目が拒むだけの権限の組の名。
  */
-const READ_SCOPE_PROFILE_KEY = 'default_permissions';
+const PROFILE_KEY = 'default_permissions';
 const READ_SCOPE_FILESYSTEM_KEY = 'permissions.cjob-ro-<id>.filesystem';
+const DENY_ONLY_SANDBOX_KEY = 'sandbox_mode';
+const DENY_ONLY_EXTENDS_KEY = 'permissions.<name>.extends';
+const DENY_ONLY_FILESYSTEM_KEY = 'permissions.<name>.filesystem';
 export const ALLOWED_CONFIG_OVERRIDES = Object.freeze([
   Object.freeze({
     key: 'model_reasoning_effort', keyPattern: /^model_reasoning_effort=/, pattern: /^model_reasoning_effort=[a-z]+$/,
@@ -164,12 +196,27 @@ export const ALLOWED_CONFIG_OVERRIDES = Object.freeze([
     key: 'features.image_generation', keyPattern: /^features\.image_generation=/, pattern: /^features\.image_generation=true$/,
   }),
   Object.freeze({
-    key: READ_SCOPE_PROFILE_KEY, keyPattern: /^default_permissions=/, pattern: /^default_permissions="cjob-ro-([0-9a-f]{8})"$/,
+    key: PROFILE_KEY,
+    keyPattern: /^default_permissions=/,
+    pattern: /^default_permissions="(?:cjob-ro-([0-9a-f]{8})|(claude-(?:ro|ws)-[0-9a-f]{8}))"$/,
   }),
   Object.freeze({
     key: READ_SCOPE_FILESYSTEM_KEY,
     keyPattern: /^permissions\.cjob-ro-[0-9a-f]{8}\.filesystem=/,
     pattern: READ_SCOPE_FILESYSTEM_PATTERN,
+  }),
+  Object.freeze({
+    key: DENY_ONLY_SANDBOX_KEY, keyPattern: /^sandbox_mode=/, pattern: /^sandbox_mode="read-only"$/,
+  }),
+  Object.freeze({
+    key: DENY_ONLY_EXTENDS_KEY,
+    keyPattern: /^permissions\.claude-(?:ro|ws)-[0-9a-f]{8}\.extends=/,
+    pattern: DENY_ONLY_EXTENDS_PATTERN,
+  }),
+  Object.freeze({
+    key: DENY_ONLY_FILESYSTEM_KEY,
+    keyPattern: /^permissions\.claude-(?:ro|ws)-[0-9a-f]{8}\.filesystem=/,
+    pattern: DENY_ONLY_FILESYSTEM_PATTERN,
   }),
 ]);
 
@@ -242,6 +289,10 @@ export const FORM_REJECTION = Object.freeze({
   readRootMissing: 'read-root-missing', // 名指しのフォルダが無い・フォルダでない
   readRootNotPhysical: 'read-root-not-physical', // 名指しのフォルダの実パスが元の字と違う（リンクを含むなど）
   readScopeWorkspaceDenied: 'read-scope-workspace-denied', // 読む範囲を縛る組があり、作業フォルダが、readRootDenied と同じ決まりに当たる
+  denyOnlyIncomplete: 'deny-only-incomplete', // 拒むだけの権限の組の4つのどれかが欠ける
+  denyOnlyMismatch: 'deny-only-mismatch', // 拒むだけの権限の組の名がそろっていない
+  denyOnlyWithSandbox: 'deny-only-with-sandbox', // 拒むだけの権限の組と -s が一緒にある
+  denyOnlyWithReadScope: 'deny-only-with-read-scope', // 拒むだけの権限の組と、読む範囲を縛る組が混ざる
 });
 
 /**
@@ -379,10 +430,10 @@ function readRootRejection(root, fsImpl, denied) {
 }
 
 // 読む範囲を縛る組（default_permissions と permissions.<名>.filesystem）を照らす。組が無ければ null。
-function readScopeRejection(readScope, sandboxGiven, { accountsDir, fs: fsImpl }) {
-  const profile = readScope.get(READ_SCOPE_PROFILE_KEY);
-  const filesystem = readScope.get(READ_SCOPE_FILESYSTEM_KEY);
-  if (!profile && !filesystem) return null;
+function readScopeRejection(overrides, sandboxGiven, { accountsDir, fs: fsImpl }) {
+  const profile = overrides.get(PROFILE_KEY);
+  const filesystem = overrides.get(READ_SCOPE_FILESYSTEM_KEY);
+  if (!profile?.[1] && !filesystem) return null; // 拒むだけの権限の組の名は、denyOnlyRejection が照らし終えている
   if (!profile || !filesystem) return FORM_REJECTION.readScopeUnpaired;
   if (profile[1] !== filesystem[1]) return FORM_REJECTION.readScopeMismatch;
   if (sandboxGiven) return FORM_REJECTION.readScopeWithSandbox;
@@ -393,6 +444,24 @@ function readScopeRejection(readScope, sandboxGiven, { accountsDir, fs: fsImpl }
     const detail = readRootRejection(root, fsImpl, denied);
     if (detail) return detail;
   }
+  return null;
+}
+
+// 拒むだけの権限の組（4つの -c）を照らす。組の語が1つも無ければ null。default_permissions は、名の形で
+// どちらの組の語かを見分ける。
+function denyOnlyRejection(overrides, sandboxGiven) {
+  const profile = overrides.get(PROFILE_KEY);
+  const sandboxMode = overrides.get(DENY_ONLY_SANDBOX_KEY);
+  const base = overrides.get(DENY_ONLY_EXTENDS_KEY);
+  const filesystem = overrides.get(DENY_ONLY_FILESYSTEM_KEY);
+  const name = profile?.[2];
+  if (!name && !sandboxMode && !base && !filesystem) return null;
+  if (profile?.[1] || overrides.has(READ_SCOPE_FILESYSTEM_KEY)) return FORM_REJECTION.denyOnlyWithReadScope;
+  if (!name || !sandboxMode || !base || !filesystem) return FORM_REJECTION.denyOnlyIncomplete;
+  if ((base[1] ?? base[2]) !== name || filesystem[1] !== name) return FORM_REJECTION.denyOnlyMismatch;
+  if (sandboxGiven) return FORM_REJECTION.denyOnlyWithSandbox;
+  const paths = [...filesystem[2].matchAll(DENY_ONLY_PATH)].map(entry => entry[1]);
+  if (new Set(paths).size !== paths.length) return FORM_REJECTION.duplicate;
   return null;
 }
 
@@ -423,8 +492,8 @@ function readScopeFsOrDefault(readScopeFs) {
  * @returns {string|null}
  */
 function readScopeWorkspaceRejection(configOverrides, cwd, { accountsDir, fs: fsImpl }) {
-  const profileEntry = ALLOWED_CONFIG_OVERRIDES.find(entry => entry.key === READ_SCOPE_PROFILE_KEY);
-  if (!configOverrides.some(value => profileEntry.keyPattern.test(value))) return null;
+  const filesystemEntry = ALLOWED_CONFIG_OVERRIDES.find(entry => entry.key === READ_SCOPE_FILESYSTEM_KEY);
+  if (!configOverrides.some(value => filesystemEntry.keyPattern.test(value))) return null;
   const denied = readScopeDeniedPlaces(fsImpl, accountsDir);
   const path = resolve(cwd);
   if (overlapsDeniedPlace(path, denied) || overlapsDeniedIdentity(path, fsImpl, denied)) {
@@ -437,7 +506,7 @@ function readScopeWorkspaceRejection(configOverrides, cwd, { accountsDir, fs: fs
 function matchExecMiddle(middle, readScopeOptions) {
   const seen = new Set();
   const configOverrides = [];
-  const readScope = new Map();
+  const overrides = new Map();
   let imageCount = 0;
   for (let i = 0; i < middle.length; i += 1) {
     const word = middle[i];
@@ -462,7 +531,7 @@ function matchExecMiddle(middle, readScopeOptions) {
         const seenKey = `-c ${entry.key}`;
         if (seen.has(seenKey)) return { rejected: FORM_REJECTION.duplicate };
         seen.add(seenKey);
-        if (entry.key === READ_SCOPE_PROFILE_KEY || entry.key === READ_SCOPE_FILESYSTEM_KEY) readScope.set(entry.key, match);
+        overrides.set(entry.key, match);
         configOverrides.push(value);
         continue;
       }
@@ -478,8 +547,9 @@ function matchExecMiddle(middle, readScopeOptions) {
     return { rejected: FORM_REJECTION.unknownWord };
   }
   if (imageCount > 0 && !seen.has(SEPARATOR)) return { rejected: FORM_REJECTION.missingSeparator };
-  const readScopeDetail = readScopeRejection(readScope, seen.has('-s'), readScopeOptions);
-  if (readScopeDetail) return { rejected: readScopeDetail };
+  const scopeDetail = denyOnlyRejection(overrides, seen.has('-s'))
+    ?? readScopeRejection(overrides, seen.has('-s'), readScopeOptions);
+  if (scopeDetail) return { rejected: scopeDetail };
   return { configOverrides };
 }
 
@@ -608,8 +678,8 @@ const KILL_SIGNAL = 'SIGKILL';
  *
  * includeFirstLayer を false にすると第1層を付けない（口座のフォルダの config.toml だけで遮断が
  * 効いているかを見る点検のため）。configOverrides の値は通すキーの表に合うものだけを受け、
- * 合わなければ TypeError を投げる。ここで見るのは値の形だけで、読む範囲を縛る組の組・8桁の一致・
- * 名指しのフォルダの確かめは matchLaunchForm が済ませている前提にする。
+ * 合わなければ TypeError を投げる。ここで見るのは値の形だけで、読む範囲を縛る組と拒むだけの権限の
+ * 組の組・名の一致・名指しのフォルダの確かめは matchLaunchForm が済ませている前提にする。
  *
  * @param {readonly string[]} [configOverrides] matchLaunchForm の結果の configOverrides
  * @param {{ includeFirstLayer?: boolean }} [options]
