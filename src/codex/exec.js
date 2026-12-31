@@ -8,8 +8,8 @@
 //   3. 有効化の二重ゲート（enabled と多口座のリスク承認）。満たさなければ `disabled`。
 //   4. 起動の型の照合（account-config.js）。型に当たらなければ `argument rejected (form)`。拒否は
 //      使用量の読取の送信より前に行う。続けて、環境に CODEX_AUTH_ENV_NAMES のどれかがあれば
-//      （値は問わない）、変数の名前と外す案内の1行で止まる。codex はこれらを口座のフォルダの auth.json
-//      より先に使うので、あると選んだ口座で動かない。
+//      （値は問わない）、変数の名前と外す案内の1行で止まる。codex は、認証の変数を口座のフォルダの
+//      auth.json より先に使い、更新の宛先の変数があれば更新用トークンをそこへ送る。
 //   5. 口座の選択。先に常駐へ問い合わせる（consultDaemon。既定は consultDaemonSelect で、Codex CLI が
 //      見つからないときは問い合わせない）。常駐が 200 で答えたら、その判定を手順2の設定と照らして
 //      使い（下の「常駐があるとき」）、1回読みはしない。常駐が無い（null）ときは、その場の1回読みで選ぶ。
@@ -440,7 +440,11 @@ export async function selectWithRefreshTurn({ config, label, codexPath, readAcco
     }
   }
   if (!decision.expired) return decision;
-  return refuse([formatVerdictLine(decision.expired.label, VERDICT.accessTokenExpired), EXEC_LINE.loginRenewalBusy]);
+  // 読んだ口座の行と案内は残し、起動するという警告（--account あり）と no account available だけを差し替える。
+  const lines = decision.ok
+    ? [formatVerdictLine(label, VERDICT.accessTokenExpired), formatReloginGuidance(label)]
+    : decision.lines.filter(line => line !== EXEC_LINE.noAccountAvailable);
+  return refuse([...lines, EXEC_LINE.loginRenewalBusy]);
 }
 
 // --- 口座の選択（常駐あり） ----------------------------------------------------------------------
@@ -644,7 +648,6 @@ export function launchAndRelay(launch, { spawn = spawnChild, signals = processSi
       failed();
       return;
     }
-    onSpawn(child.pid);
     for (const signal of FORWARDED_SIGNALS) {
       const handler = () => {
         try { child.kill(signal); } catch { /* 子が既に終わっていれば送れなくてよい */ }
@@ -652,6 +655,7 @@ export function launchAndRelay(launch, { spawn = spawnChild, signals = processSi
       handlers.set(signal, handler);
       signals.on(signal, handler);
     }
+    onSpawn(child.pid);
     // error は起動できなかったときのほか、転送の kill が失敗したときにも届く。起動できていれば
     // （pid があれば）子の終わりを待つ。
     child.on('error', () => {

@@ -693,7 +693,8 @@ for (const argv of [STDIN_EXEC, ['--account', 'alpha', ...STDIN_EXEC]]) {
     assert.equal(waits, REFRESH_WAIT_LIMIT);
     assert.equal(result.code, 1);
     assert.equal(launchCount(f), 0);
-    assert.deepEqual(result.lines, [formatRenewalWait('alpha'), formatVerdictLine('alpha', 'access-token-expired'), EXEC_LINE.loginRenewalBusy]);
+    assert.deepEqual(result.lines, [formatRenewalWait('alpha'), formatVerdictLine('alpha', 'access-token-expired'),
+      'run codex-rotator login --label alpha --relogin', EXEC_LINE.loginRenewalBusy]);
     turn.release();
   });
 }

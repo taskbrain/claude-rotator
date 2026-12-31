@@ -60,11 +60,11 @@ test('many processes taking over a dead turn at the same moment: exactly one get
   const children = Array.from({ length: 8 }, () =>
     spawn(process.execPath, ['--input-type=module', '-e', script, String(startAt)], { env: { PATH: process.env.PATH } }));
   // 全部が答えるまで、どの子も終わらせない（勝った子が先に消えると、遅い子が正しく引き継ぐため）。
+  t.after(() => { for (const child of children) child.stdin.end(); });
   const outputs = await Promise.all(children.map(child => new Promise((resolveOut, rejectOut) => {
     child.on('error', rejectOut);
-    child.on('exit', () => rejectOut(new Error('a child ended before every child answered')));
+    child.once('exit', () => rejectOut(new Error('a child ended before every child answered')));
     child.stdout.once('data', chunk => resolveOut(String(chunk)));
   })));
-  for (const child of children) child.stdin.end();
   assert.equal(outputs.filter(out => out === 'T').length, 1, outputs.join(' '));
 });
