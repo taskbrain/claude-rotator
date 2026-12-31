@@ -26,10 +26,11 @@ import {
 } from '../../src/codex/daemon.js';
 import {
   EXEC_DAEMON_TIMEOUT_MS, EXEC_LINE, EXEC_USAGE, FORWARDED_SIGNALS, createOneShotUsageReader, formatConfigStaleGuidance,
-  formatLastResortWarning, formatVerdictLine, parseExecArgs, runExec, verdictWordOf,
+  REFRESH_WAIT_LIMIT, formatExpiredLastResortWarning, formatLastResortWarning, formatVerdictLine, parseExecArgs, runExec, verdictWordOf,
 } from '../../src/codex/exec.js';
 import { main } from '../../src/codex/cli.js';
 import { createCodexLogger } from '../../src/codex/logger.js';
+import { takeRefreshTurn } from '../../src/codex/refresh-turn.js';
 import { codexRotatorConfigDir, codexRotatorConfigPath, controlTokenPath } from '../../src/codex/paths.js';
 import { CODEX_STATE_OF_WORD } from '../../src/shared/codex-status-schema.js';
 import { requestLocal } from '../../src/shared/local-http.js';
@@ -616,6 +617,97 @@ test('without --account, does not pick an account whose usage is unknown or that
     EXEC_LINE.noAccountAvailable,
   ]);
   assertNoLeaks(result, ['alpha', 'beta', 'gamma']);
+});
+
+// --- 期限切れの口座の起動 -------------------------------------------------------------------------
+
+const STDIN_EXEC = ['--', 'exec', '--json', '-'];
+const renewLogin = (f, label) => writeFile(join(f.homes[label], 'auth.json'), authJson(label), { mode: 0o600 });
+const noSleep = async () => { throw new Error('must not wait'); };
+
+test('a non-interactive exec launches the first account whose login only expired when no other account is available', async t => {
+  const f = await fixture(t, { accounts: [{ label: 'alpha' }, { label: 'held', creds: 'expired', usagePolicy: policy({ blockWhenUnknown: true }) },
+    { label: 'beta', creds: 'expired' }, { label: 'gamma', creds: 'expired' }] });
+  const fetch = fakeFetch(() => jsonResponse(usageBody({ secondary: 100 })));
+  const result = await f.run(STDIN_EXEC, { fetchImpl: fetch.impl, sleep: noSleep });
+  assert.equal(result.code, 0);
+  assert.equal(launchCount(f), 1);
+  assert.equal(f.launches[0].options.env.CODEX_HOME, f.homes.beta);
+  assert.equal(result.lines.at(-1), formatExpiredLastResortWarning('beta'));
+  assert.ok(!result.lines.includes(EXEC_LINE.noAccountAvailable));
+  assertNoLeaks(result, ['alpha', 'held', 'beta', 'gamma']);
+  // 終わった後は、次の起動が待たずに順番を取れる。
+  assert.notEqual(takeRefreshTurn({ env: f.env, label: 'beta' }), null);
+});
+
+test('an expired account is not used while another account is available', async t => {
+  const f = await fixture(t, { accounts: [{ label: 'alpha', creds: 'expired' }, { label: 'beta' }] });
+  const result = await f.run(STDIN_EXEC, { fetchImpl: fakeFetch(() => jsonResponse(usageBody())).impl, sleep: noSleep });
+  assert.equal(result.code, 0);
+  assert.equal(f.launches[0].options.env.CODEX_HOME, f.homes.beta);
+});
+
+test('a login the upstream rejects is not a last resort', async t => {
+  const rejected = await fixture(t);
+  const refused = await rejected.run(STDIN_EXEC, { fetchImpl: fakeFetch(() => jsonResponse({}, 401)).impl, sleep: noSleep });
+  assert.equal(refused.lines.at(-1), EXEC_LINE.noAccountAvailable);
+  assert.equal(launchCount(rejected), 0);
+});
+
+test('an interactive launch without --account does not use an expired login', async t => {
+  const expired = await fixture(t, { accounts: [{ label: 'alpha', creds: 'expired' }] });
+  const interactive = await expired.run(['--'], { sleep: noSleep });
+  assert.equal(interactive.lines.at(-1), EXEC_LINE.noAccountAvailable);
+  assert.equal(launchCount(expired), 0);
+});
+
+for (const [usage, launches] of [[10, 2], [95, 1]]) {
+  test(`two launches at once: the second waits for the renewed login, then the usage check applies (${usage}%)`, async t => {
+    let first;
+    const f = await fixture(t, { accounts: [{ label: 'alpha', creds: 'expired' }], launch: child => {
+      if (first) setImmediate(() => child.emit('close', 0, null));
+      else first = child;
+    } });
+    const fetchImpl = fakeFetch(() => jsonResponse(usageBody({ secondary: usage }))).impl;
+    const running = f.run(STDIN_EXEC, { fetchImpl, sleep: noSleep });
+    while (!first) await new Promise(resolveTick => { setImmediate(resolveTick); });
+    let waits = 0;
+    const second = await f.run(STDIN_EXEC, { fetchImpl, sleep: async () => {
+      assert.equal(launchCount(f), 1, 'never two launches on the same expired login');
+      if (++waits === 3) await renewLogin(f, 'alpha');
+    } });
+    assert.equal(waits, 3);
+    assert.equal(launchCount(f), launches);
+    assert.equal(second.lines.at(-1), launches === 2 ? formatVerdictLine('alpha', 'ok') : EXEC_LINE.noAccountAvailable);
+    first.emit('close', 0, null);
+    assert.equal((await running).code, 0);
+  });
+}
+
+for (const [argv, launches] of [[STDIN_EXEC, 0], [['--account', 'alpha', ...STDIN_EXEC], 1]]) {
+  test(`when the login is never renewed, the wait ends with ${launches} launch (${argv[0]})`, async t => {
+    const f = await fixture(t, { accounts: [{ label: 'alpha', creds: 'expired' }] });
+    const turn = takeRefreshTurn({ env: f.env, label: 'alpha' });
+    let waits = 0;
+    await f.run(argv, { sleep: async () => { waits++; } });
+    assert.equal(waits, REFRESH_WAIT_LIMIT);
+    assert.equal(launchCount(f), launches);
+    turn.release();
+  });
+}
+
+test('an explicit account with an expired login takes the turn while codex runs and gives it back when the guard refuses', async t => {
+  let child;
+  const f = await fixture(t, { accounts: [{ label: 'alpha', creds: 'expired' }], launch: started => { child = started; } });
+  const running = f.run(['--account', 'alpha', ...STDIN_EXEC], { sleep: noSleep });
+  while (!child) await new Promise(resolveTick => { setImmediate(resolveTick); });
+  assert.equal(takeRefreshTurn({ env: f.env, label: 'alpha' }), null);
+  child.emit('close', 0, null);
+  await running;
+  await writeFile(join(f.homes.alpha, 'config.toml'), '', { mode: 0o600 });
+  const refused = await f.run(STDIN_EXEC, { sleep: noSleep });
+  assert.match(refused.lines.at(-1), /^guard unverified/);
+  assert.notEqual(takeRefreshTurn({ env: f.env, label: 'alpha' }), null);
 });
 
 // --- 起動の引数・点検 ---------------------------------------------------------------------------

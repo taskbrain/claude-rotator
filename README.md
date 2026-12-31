@@ -1316,7 +1316,12 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
   7. 選んだ口座のフォルダで、守りの点検を行います。通らなければ `guard unverified (<理由>)`。
   8. 第1層を先頭に付けて、本物の `codex` を起動します。起動できなければ `launch failed`。標準入出力は受け継ぎ、exec 自身は標準出力に何も書きません。`codex` の終了コードをそのまま返し、`codex` がシグナルで終わったときは同じシグナルを自分へ当て直します。
 - 口座の選び方（常駐が無いとき。その場で、口座の資格情報で使用量を1回読みます）
-  - `--account` なし：設定の並び順に1口座ずつ読み、使用量が全部読めて、使えると答え、申告された全部の窓の使用率が `resumeUsedPercent` 以下の、最初の口座を選びます。使用量が分からない口座は選びません。1つも無ければ `no account available`。
+  - `--account` なし：設定の並び順に1口座ずつ読み、使用量が全部読めて、使えると答え、申告された全部の窓の使用率が `resumeUsedPercent` 以下の、最初の口座を選びます。使用量が分からない口座は選びません。1つも無ければ `no account available`。ただし、非対話の `exec` では、アクセストークンの期限が切れただけの口座（`access-token-expired`。`blockWhenUnknown` が `true` の口座を除く）があれば、並び順で最初のものを最後の手段として起動します。`codex` が起動の後にログインを更新できれば、再ログインは要りません。期限切れの間は使用量を読めないので、この1回は `stopUsedPercent` を超えた口座で起動することがあります。`status` の `next` には、この最後の手段は出ません。
+
+    ```text
+    warning: login expired for <ラベル> and no other account is available; launching it so codex can renew the login; if codex asks you to log in, stop it and run codex-rotator login --label <ラベル> --relogin
+    ```
+
   - `--account` あり：その口座だけを読みます。資格情報が読めなければ `no creds`、どれかの窓の使用率が `stopUsedPercent` 以上（または使えないと答えた）なら `account stopped`、使用量が分からないときは、`blockWhenUnknown` が `true` なら `usage unknown (blockWhenUnknown)`、`false` なら次の警告の1行を出して起動します。
 
     ```text
@@ -1324,6 +1329,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
     ```
 
     ログインが切れているときは、この行の後ろに `; if codex asks you to log in, stop it and run codex-rotator login --label <ラベル> --relogin` が付きます。
+  - 期限切れの口座の起動は、`--account` の有無によらず、口座ごとに1つずつです（`--version` を除きます）。`codex` は別のプロセスとの間でログインの更新を調整しないため、同時に起動すると再ログインが要る状態になることがあります。後から来た方は、ログインが更新されるのを最大60秒待ち、更新されたら口座を選び直します。更新されなければ、`--account` なしは `no account available` で止まり、`--account` ありは上の警告を出して起動します。順番の記録は `$XDG_STATE_HOME/codex-rotator/refresh-turns` に置き、中身はプロセスの番号だけです。
   - 読んだ口座ごとに `usage <ラベル>: <語>` の1行を出します。`<語>` は、読めたときは `ok`、読めなかったときは理由の語です（例：`access-token-expired`・`credentials-unavailable`・`unauthorized`）。
   - ログインが切れた口座（`access-token-expired`・`unauthorized`）には `run codex-rotator login --label <ラベル> --relogin` を、資格情報が読めない口座（`credentials-unavailable`）には `run codex-rotator remove --label <ラベル>, then log in again with codex-rotator login` を案内します。
 
@@ -2902,7 +2908,12 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
   7. Run the guard check in the selected account folder. If it does not pass: `guard unverified (<reason>)`.
   8. Launch the real `codex` with the first layer in front. If it cannot be launched: `launch failed`. Standard input and output are inherited, and `exec` itself writes nothing to standard output. The exit code of `codex` is returned as is; if `codex` ends by a signal, the same signal is raised on `exec` itself.
 - How the account is selected (without the daemon: usage is read once on the spot, with each account's credentials):
-  - Without `--account`: accounts are read one by one in config order, and the first account whose usage is fully read, that is reported as usable, and whose every reported window is at or below `resumeUsedPercent` is selected. Accounts with unknown usage are not selected. If none qualifies: `no account available`.
+  - Without `--account`: accounts are read one by one in config order, and the first account whose usage is fully read, that is reported as usable, and whose every reported window is at or below `resumeUsedPercent` is selected. Accounts with unknown usage are not selected. If none qualifies: `no account available`. There is one exception, for a non-interactive `exec`: if an account's access token has only expired (`access-token-expired`, except accounts with `blockWhenUnknown` set to `true`), the first such account in config order is launched as a last resort. If `codex` can renew the login after it starts, no new login is needed. Usage cannot be read while the login is expired, so this one launch may use an account that is over `stopUsedPercent`. `next` in `status` does not show this last resort.
+
+    ```text
+    warning: login expired for <label> and no other account is available; launching it so codex can renew the login; if codex asks you to log in, stop it and run codex-rotator login --label <label> --relogin
+    ```
+
   - With `--account`: only that account is read. If its credentials cannot be read: `no creds`; if a window is at or above `stopUsedPercent` (or it is reported as not usable): `account stopped`; if its usage is unknown, `usage unknown (blockWhenUnknown)` when `blockWhenUnknown` is `true`, and when it is `false` the following warning line is printed and `codex` is launched:
 
     ```text
@@ -2910,6 +2921,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
     ```
 
     When the login has expired, `; if codex asks you to log in, stop it and run codex-rotator login --label <label> --relogin` is appended to that line.
+  - Launches on an expired login run one at a time per account, with or without `--account` (except `--version`). `codex` does not coordinate login renewal between processes, so launching two at once can leave the account needing a new login. The later launch waits up to 60 seconds for the login to be renewed and then selects again. If it is not renewed, a launch without `--account` stops with `no account available`, and one with `--account` prints the warning above and launches. The turn is recorded in `$XDG_STATE_HOME/codex-rotator/refresh-turns` and holds only a process number.
   - For each account read, one line `usage <label>: <word>` is printed. `<word>` is `ok` when the usage was read, otherwise a reason word (for example `access-token-expired`, `credentials-unavailable`, `unauthorized`).
   - For an account whose login has expired (`access-token-expired`, `unauthorized`) it suggests `run codex-rotator login --label <label> --relogin`; for an account whose credentials cannot be read (`credentials-unavailable`) it suggests `run codex-rotator remove --label <label>, then log in again with codex-rotator login`.
 
