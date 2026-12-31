@@ -26,7 +26,7 @@ import {
 } from '../../src/codex/daemon.js';
 import {
   EXEC_DAEMON_TIMEOUT_MS, EXEC_LINE, EXEC_USAGE, FORWARDED_SIGNALS, createOneShotUsageReader, formatConfigStaleGuidance,
-  REFRESH_WAIT_LIMIT, formatExpiredLastResortWarning, formatLastResortWarning, formatVerdictLine, parseExecArgs, runExec, verdictWordOf,
+  REFRESH_WAIT_LIMIT, formatExpiredLastResortWarning, formatRenewalWait, formatLastResortWarning, formatVerdictLine, parseExecArgs, runExec, verdictWordOf,
 } from '../../src/codex/exec.js';
 import { main } from '../../src/codex/cli.js';
 import { createCodexLogger } from '../../src/codex/logger.js';
@@ -684,14 +684,16 @@ for (const [usage, launches] of [[10, 2], [95, 1]]) {
   });
 }
 
-for (const [argv, launches] of [[STDIN_EXEC, 0], [['--account', 'alpha', ...STDIN_EXEC], 1]]) {
-  test(`when the login is never renewed, the wait ends with ${launches} launch (${argv[0]})`, async t => {
+for (const argv of [STDIN_EXEC, ['--account', 'alpha', ...STDIN_EXEC]]) {
+  test(`when another launch holds the turn and the login is never renewed, nothing is launched (${argv[0]})`, async t => {
     const f = await fixture(t, { accounts: [{ label: 'alpha', creds: 'expired' }] });
     const turn = takeRefreshTurn({ env: f.env, label: 'alpha' });
     let waits = 0;
-    await f.run(argv, { sleep: async () => { waits++; } });
+    const result = await f.run(argv, { sleep: async () => { waits++; } });
     assert.equal(waits, REFRESH_WAIT_LIMIT);
-    assert.equal(launchCount(f), launches);
+    assert.equal(result.code, 1);
+    assert.equal(launchCount(f), 0);
+    assert.deepEqual(result.lines, [formatRenewalWait('alpha'), formatVerdictLine('alpha', 'access-token-expired'), EXEC_LINE.loginRenewalBusy]);
     turn.release();
   });
 }
@@ -702,6 +704,8 @@ test('an explicit account with an expired login takes the turn while codex runs 
   const running = f.run(['--account', 'alpha', ...STDIN_EXEC], { sleep: noSleep });
   while (!child) await new Promise(resolveTick => { setImmediate(resolveTick); });
   assert.equal(takeRefreshTurn({ env: f.env, label: 'alpha' }), null);
+  const onlyCodexLeft = (pid) => { if (pid !== child.pid) throw Object.assign(new Error('gone'), { code: 'ESRCH' }); };
+  assert.equal(takeRefreshTurn({ env: f.env, label: 'alpha', kill: onlyCodexLeft }), null, 'held while codex outlives exec');
   child.emit('close', 0, null);
   await running;
   await writeFile(join(f.homes.alpha, 'config.toml'), '', { mode: 0o600 });
@@ -801,6 +805,7 @@ test('refuses without spawning anything when CODEX_API_KEY or CODEX_ACCESS_TOKEN
   const cases = [
     [{ CODEX_API_KEY: keyValue }, 'auth env set (CODEX_API_KEY); unset and run again to use the chosen account'],
     [{ CODEX_ACCESS_TOKEN: accessValue }, 'auth env set (CODEX_ACCESS_TOKEN); unset and run again to use the chosen account'],
+    [{ CODEX_REFRESH_TOKEN_URL_OVERRIDE: accessValue }, 'auth env set (CODEX_REFRESH_TOKEN_URL_OVERRIDE); unset and run again to use the chosen account'],
     [{ CODEX_API_KEY: '', CODEX_ACCESS_TOKEN: accessValue },
       'auth env set (CODEX_API_KEY, CODEX_ACCESS_TOKEN); unset and run again to use the chosen account'],
   ];

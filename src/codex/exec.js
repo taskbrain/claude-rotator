@@ -7,7 +7,7 @@
 //      口座のフォルダのすべてに使う。
 //   3. 有効化の二重ゲート（enabled と多口座のリスク承認）。満たさなければ `disabled`。
 //   4. 起動の型の照合（account-config.js）。型に当たらなければ `argument rejected (form)`。拒否は
-//      使用量の読取の送信より前に行う。続けて、環境に CODEX_API_KEY か CODEX_ACCESS_TOKEN があれば
+//      使用量の読取の送信より前に行う。続けて、環境に CODEX_AUTH_ENV_NAMES のどれかがあれば
 //      （値は問わない）、変数の名前と外す案内の1行で止まる。codex はこれらを口座のフォルダの auth.json
 //      より先に使うので、あると選んだ口座で動かない。
 //   5. 口座の選択。先に常駐へ問い合わせる（consultDaemon。既定は consultDaemonSelect で、Codex CLI が
@@ -110,14 +110,15 @@ export const EXEC_LINE = Object.freeze({
   noCreds: 'no creds',
   noAccountAvailable: 'no account available',
   launchFailed: 'launch failed',
+  loginRenewalBusy: 'login renewal busy',
   configStale: 'config stale',
 });
 
 /**
- * 環境にあると codex が口座のフォルダの auth.json より先に使う認証の変数。あれば起動しない（点検の子も
- * 起動しない）。値は読まず、出さない。
+ * 環境にあると codex が口座のフォルダの auth.json より先に使う認証の変数と、ログインの更新で更新用トークンを
+ * 送る先を変える変数（CODEX_REFRESH_TOKEN_URL_OVERRIDE）。あれば起動しない（点検の子も起動しない）。値は読まず、出さない。
  */
-export const CODEX_AUTH_ENV_NAMES = Object.freeze(['CODEX_API_KEY', 'CODEX_ACCESS_TOKEN']);
+export const CODEX_AUTH_ENV_NAMES = Object.freeze(['CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'CODEX_REFRESH_TOKEN_URL_OVERRIDE']);
 
 /** 認証の変数があって止まるときの1行（改行は含めない）。含めるのは変数の名前だけ。 */
 export function formatAuthEnvSet(names) {
@@ -183,6 +184,11 @@ export function formatUnknownUsageWarning(label, word) {
  */
 export function formatLastResortWarning(label) {
   return `warning: usage unknown for ${label}; launching it as the last resort`;
+}
+
+/** 同じ口座のログインの更新を待ち始めるときの1行。 */
+export function formatRenewalWait(label) {
+  return `waiting for another launch to renew the login for ${label}`;
 }
 
 /** 期限切れの口座を最後の手段で起動するときの警告の1行。 */
@@ -401,14 +407,16 @@ const sleepMs = ms => new Promise(resolveSleep => { setTimeout(resolveSleep, ms)
  *     決める。使用量は読めないので、停止しきい値を超えた口座のことがある。
  *   - --account あり: 選ぶ口座はふだんと同じ。
  * どちらも、札を取った後に期限がまだ切れていることを読み直す。札をほかのプロセスが持っている間は、期限だけを
- * 読み直して待つ。更新が済んでいたら、はじめから選び直す（使用量の条件はふだんと同じに当てる）。待っても
- * 更新されなければ、--account なしは起動せず、--account ありは今までどおり警告を出して起動する（上限の
- * 60秒は、Codex CLI の1回の更新の期限の45秒より長い）。
- * 札を取ったときだけ、決定に turn が入る。呼出し元は、起動した codex が終わったら turn.release() を呼ぶ。
+ * 読み直して待つ（待ち始めに1行を出す）。更新が済んでいたら、はじめから選び直す（使用量の条件はふだんと同じに
+ * 当てる）。期限切れのまま札を取れなければ、--account の有無によらず起動しない。
+ * 札を取ったときだけ、決定に turn が入る。呼出し元は、起動した codex の番号を
+ * turn.addChild() へ渡し、codex が終わったら turn.release() を呼ぶ。
  */
-export async function selectWithRefreshTurn({ config, label, codexPath, readAccount, takeTurn, sleep = sleepMs }) {
+export async function selectWithRefreshTurn({ config, label, codexPath, readAccount, takeTurn, sleep = sleepMs,
+  say = () => {} }) {
   const select = () => selectWithoutDaemon({ config, label, codexPath, readAccount });
   let decision = await select();
+  let waited = false;
   for (let waits = 0; decision.expired; waits++) {
     const account = decision.expired;
     const turn = takeTurn(account.label);
@@ -425,9 +433,14 @@ export async function selectWithRefreshTurn({ config, label, codexPath, readAcco
     }
     if (renewed) decision = await select();
     if (waits >= REFRESH_WAIT_LIMIT) break;
-    if (!renewed) await sleep(REFRESH_WAIT_INTERVAL_MS);
+    if (!renewed) {
+      if (!waited) say(formatRenewalWait(account.label));
+      waited = true;
+      await sleep(REFRESH_WAIT_INTERVAL_MS);
+    }
   }
-  return decision;
+  if (!decision.expired) return decision;
+  return refuse([formatVerdictLine(decision.expired.label, VERDICT.accessTokenExpired), EXEC_LINE.loginRenewalBusy]);
 }
 
 // --- 口座の選択（常駐あり） ----------------------------------------------------------------------
@@ -600,7 +613,7 @@ const raiseOnSelf = signal => process.kill(process.pid, signal);
  * @returns {Promise<number>}
  */
 export function launchAndRelay(launch, { spawn = spawnChild, signals = processSignals, raiseSignal = raiseOnSelf,
-  say = () => {} } = {}) {
+  say = () => {}, onSpawn = () => {} } = {}) {
   return new Promise(resolveExit => {
     const handlers = new Map();
     let settled = false;
@@ -631,6 +644,7 @@ export function launchAndRelay(launch, { spawn = spawnChild, signals = processSi
       failed();
       return;
     }
+    onSpawn(child.pid);
     for (const signal of FORWARDED_SIGNALS) {
       const handler = () => {
         try { child.kill(signal); } catch { /* 子が既に終わっていれば送れなくてよい */ }
@@ -732,7 +746,7 @@ export async function runExec(argv = [], io = {}, deps = {}) {
     || (form.form === LAUNCH_FORM.interactive && parsed.account !== null);
   const selection = { config, label: parsed.account, codexPath, readAccount };
   const decision = daemonDecision ?? (mayRenewLogin
-    ? await selectWithRefreshTurn({ ...selection, sleep: deps.sleep, takeTurn: label => takeRefreshTurn({ env, label }) })
+    ? await selectWithRefreshTurn({ ...selection, sleep: deps.sleep, say, takeTurn: label => takeRefreshTurn({ env, label }) })
     : await selectWithoutDaemon(selection));
   for (const line of decision.lines) say(line);
   if (!decision.ok) return EXEC_REFUSED_EXIT_CODE;
@@ -755,6 +769,6 @@ export async function runExec(argv = [], io = {}, deps = {}) {
       say(prepared.kind === ARGUMENT_REJECTED_KIND ? formatArgumentRejected(prepared.reason) : formatGuardUnverified(prepared.reason));
       return EXEC_REFUSED_EXIT_CODE;
     }
-    return launchAndRelay(prepared.launch, { spawn, signals, raiseSignal, say });
+    return launchAndRelay(prepared.launch, { spawn, signals, raiseSignal, say, onSpawn: pid => decision.turn?.addChild(pid) });
   }
 }

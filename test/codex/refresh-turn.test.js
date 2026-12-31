@@ -54,15 +54,17 @@ test('many processes taking over a dead turn at the same moment: exactly one get
   const script = `const { takeRefreshTurn } = await import(${JSON.stringify(module)});
     while (Date.now() < Number(process.argv[1])) {}
     const turn = takeRefreshTurn({ env: { HOME: ${JSON.stringify(env.HOME)} }, label: 'alpha' });
-    process.stdout.write(turn ? 'T' : '-'); setTimeout(() => {}, 1500);`;
+    process.stdout.write(turn ? 'T' : '-'); process.stdin.resume();`;
   await writeFile(join(dir, 'alpha.1'), 'released');
   const startAt = Date.now() + 1500;
-  const outputs = await Promise.all(Array.from({ length: 8 }, () => new Promise((resolveOut, rejectOut) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, String(startAt)], { env: { PATH: process.env.PATH } });
-    let out = '';
-    child.stdout.on('data', chunk => { out += chunk; });
+  const children = Array.from({ length: 8 }, () =>
+    spawn(process.execPath, ['--input-type=module', '-e', script, String(startAt)], { env: { PATH: process.env.PATH } }));
+  // 全部が答えるまで、どの子も終わらせない（勝った子が先に消えると、遅い子が正しく引き継ぐため）。
+  const outputs = await Promise.all(children.map(child => new Promise((resolveOut, rejectOut) => {
     child.on('error', rejectOut);
-    child.on('close', () => resolveOut(out));
+    child.on('exit', () => rejectOut(new Error('a child ended before every child answered')));
+    child.stdout.once('data', chunk => resolveOut(String(chunk)));
   })));
+  for (const child of children) child.stdin.end();
   assert.equal(outputs.filter(out => out === 'T').length, 1, outputs.join(' '));
 });

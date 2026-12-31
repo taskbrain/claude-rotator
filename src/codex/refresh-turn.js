@@ -3,7 +3,8 @@
 // なりうるので、codex-rotator の側で口座ごとに1つずつにする。
 //
 // 札は `<状態のフォルダ>/refresh-turns/<ラベル>.<番号>` のファイルで、一番大きい番号だけが効く。中身は持ち主の
-// プロセスの番号か `released`。次の番号は、一番大きい番号の札が返されたか、持ち主がもう居ないときだけ、
+// プロセスの番号（起動した codex があれば、その番号も並べる。exec だけが強制終了されて codex が残っても、札は
+// 持たれたままになる）か `released`。次の番号は、一番大きい番号の札が返されたか、持ち主がもう居ないときだけ、
 // 「同じ名前が在れば失敗する」リンクで作る。古い札を消してから作り直す形にすると、2つのプロセスが同時に
 // 引き継いだときに両方が持ち主になりうるので、番号を進める。一番大きい番号の札は消さない（番号を戻さない）。
 //
@@ -15,6 +16,8 @@ import { join } from 'node:path';
 import { codexRotatorStateDir } from './paths.js';
 
 const RELEASED = 'released';
+// 上書きで前の中身が残らないように、そろえる長さ（番号2つと空白が入る）。
+const TURN_TEXT_LENGTH = 32;
 
 export const refreshTurnsDir = env => join(codexRotatorStateDir(env), 'refresh-turns');
 
@@ -40,14 +43,15 @@ function isAlive(pid, kill) {
 function isHeld(path, { kill, bootMs }) {
   const text = readFileSync(path, 'utf8').trim();
   if (text === RELEASED) return false;
-  if (!/^[1-9]\d*$/.test(text)) return true;
+  if (!/^[1-9]\d*( [1-9]\d*)?$/.test(text)) return true;
   // この機械が起動する前の札の持ち主は、同じ番号のプロセスが居ても別のもの（1分は時計のずれの分）。
   if (lstatSync(path).mtimeMs < bootMs - 60_000) return false;
-  return isAlive(Number(text), kill);
+  return text.split(' ').some(pid => isAlive(Number(pid), kill));
 }
 
 /**
- * 順番を1つ取る。取れたら { release }、ほかのプロセスが持っている・取れなかったときは null（待たない）。
+ * 順番を1つ取る。取れたら { addChild, release }、ほかのプロセスが持っている・取れなかったときは null（待たない）。
+ * addChild には、起動した codex のプロセスの番号を渡す。
  * @param {{ env: object, label: string, pid?: number, kill?: Function, bootMs?: number }} options
  */
 export function takeRefreshTurn({ env, label, pid = process.pid, kill = (target, signal) => process.kill(target, signal),
@@ -71,11 +75,15 @@ export function takeRefreshTurn({ env, label, pid = process.pid, kill = (target,
       return null;
     }
     for (const number of numbers) if (number < mine) quietUnlink(pathOf(number));
+    const write = text => {
+      // 書けなくても、このプロセスが生きている間は持ち主のままで、終われば持ち主が居なくなる。
+      try { writeFileSync(pathOf(mine), text.padEnd(TURN_TEXT_LENGTH), { flag: 'r+' }); } catch { /* 上のとおり */ }
+    };
     return Object.freeze({
-      release() {
-        // 書けなくても、このプロセスが終われば持ち主が居なくなる。
-        try { writeFileSync(pathOf(mine), RELEASED.padEnd(24), { flag: 'r+' }); } catch { /* 上のとおり */ }
+      addChild(childPid) {
+        if (Number.isSafeInteger(childPid) && childPid > 0) write(`${pid} ${childPid}`);
       },
+      release() { write(RELEASED); },
     });
   } catch {
     return null;

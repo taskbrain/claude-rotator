@@ -1310,7 +1310,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
   1. 設定を1回だけ読みます。読めなければ `config unreadable`。
   2. 2つのゲートが両方 `true` でなければ `disabled`。
   3. 起動の型に合わなければ `argument rejected (form)`。
-  4. 環境に `CODEX_API_KEY` か `CODEX_ACCESS_TOKEN` があれば（空の値でも）、`auth env set (<変数の名前>); unset and run again to use the chosen account`（両方あれば両方の名前を並べます）。値は出しません。非対話の `codex exec` は `CODEX_API_KEY` を口座のフォルダの `auth.json` より先に使い、`CODEX_ACCESS_TOKEN` も先に調べるため、あると選んだ口座で動かないことがあります。exec は、起動の型を問わず止めます。
+  4. 環境に `CODEX_API_KEY`・`CODEX_ACCESS_TOKEN`・`CODEX_REFRESH_TOKEN_URL_OVERRIDE` のどれかがあれば（空の値でも）、`auth env set (<変数の名前>); unset and run again to use the chosen account`（2つ以上あれば、あるものの名前を並べます）。値は出しません。非対話の `codex exec` は `CODEX_API_KEY` を口座のフォルダの `auth.json` より先に使い、`CODEX_ACCESS_TOKEN` も先に調べるため、あると選んだ口座で動かないことがあります。`CODEX_REFRESH_TOKEN_URL_OVERRIDE` は、ログインの更新で更新用トークンを送る先を変えます。exec は、起動の型を問わず止めます。
   5. `--account` のラベルが登録されていなければ `account not registered`。
   6. 口座を選びます（下）。本物の `codex` が見つからないときは、`--account` ありなら `cannot launch (codex-cli-missing)`、なしなら `no account available` で止まります。
   7. 選んだ口座のフォルダで、守りの点検を行います。通らなければ `guard unverified (<理由>)`。
@@ -1329,7 +1329,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
     ```
 
     ログインが切れているときは、この行の後ろに `; if codex asks you to log in, stop it and run codex-rotator login --label <ラベル> --relogin` が付きます。
-  - 期限切れの口座の起動は、`--account` の有無によらず、口座ごとに1つずつです（`--version` を除きます）。`codex` は別のプロセスとの間でログインの更新を調整しないため、同時に起動すると再ログインが要る状態になることがあります。後から来た方は、ログインが更新されるのを最大60秒待ち、更新されたら口座を選び直します。更新されなければ、`--account` なしは `no account available` で止まり、`--account` ありは上の警告を出して起動します。順番の記録は `$XDG_STATE_HOME/codex-rotator/refresh-turns` に置き、中身はプロセスの番号だけです。
+  - アクセストークンの期限が切れた後の起動は、`--account` の有無によらず、口座ごとに1つずつです（`--version` と、常駐の判定を使うときを除きます）。`codex` は別のプロセスとの間でログインの更新を調整しないため、同時に起動すると再ログインが要る状態になることがあります。後から来た方は `waiting for another launch to renew the login for <ラベル>` を出して最大60秒待ち、ログインが更新されたら口座を選び直します（この場合は、使用量を2回以上読みます）。先の `codex` が更新しないまま終わったときは、後の方が順番を取って起動します。期限切れのまま順番を取れなければ、起動せずに `login renewal busy` で止まります。順番の記録は `$XDG_STATE_HOME/codex-rotator/refresh-turns` に置き、中身は `codex-rotator` と `codex` のプロセスの番号か、返した後の `released` です。その口座の `codex` が動いていないのに `login renewal busy` が続くときは、このフォルダに書けるかを確かめ、書けるなら `<ラベル>.<番号>` のファイルを消してください。
   - 読んだ口座ごとに `usage <ラベル>: <語>` の1行を出します。`<語>` は、読めたときは `ok`、読めなかったときは理由の語です（例：`access-token-expired`・`credentials-unavailable`・`unauthorized`）。
   - ログインが切れた口座（`access-token-expired`・`unauthorized`）には `run codex-rotator login --label <ラベル> --relogin` を、資格情報が読めない口座（`credentials-unavailable`）には `run codex-rotator remove --label <ラベル>, then log in again with codex-rotator login` を案内します。
 
@@ -2902,7 +2902,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
   1. Read the config exactly once. If it cannot be read: `config unreadable`.
   2. If the two gates are not both `true`: `disabled`.
   3. If the arguments do not match a launch form: `argument rejected (form)`.
-  4. If `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` is in the environment (even with an empty value): `auth env set (<variable names>); unset and run again to use the chosen account` (when both are set, both names are listed). The value is not printed. The non-interactive `codex exec` uses `CODEX_API_KEY` before the `auth.json` in the account folder and also checks `CODEX_ACCESS_TOKEN` first, so with either one set it may not run as the selected account. `exec` stops whichever launch form is used.
+  4. If `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN` or `CODEX_REFRESH_TOKEN_URL_OVERRIDE` is in the environment (even with an empty value): `auth env set (<variable names>); unset and run again to use the chosen account` (when two or more are set, their names are listed). The value is not printed. The non-interactive `codex exec` uses `CODEX_API_KEY` before the `auth.json` in the account folder and also checks `CODEX_ACCESS_TOKEN` first, so with either one set it may not run as the selected account. `exec` stops whichever launch form is used. `CODEX_REFRESH_TOKEN_URL_OVERRIDE` changes where the refresh token is sent when the login is renewed.
   5. If the `--account` label is not registered: `account not registered`.
   6. Select an account (below). If the real `codex` is not found, it stops with `cannot launch (codex-cli-missing)` with `--account`, and with `no account available` without it.
   7. Run the guard check in the selected account folder. If it does not pass: `guard unverified (<reason>)`.
@@ -2921,7 +2921,7 @@ usage: codex-rotator exec [--account <label>] -- [codex arguments...]
     ```
 
     When the login has expired, `; if codex asks you to log in, stop it and run codex-rotator login --label <label> --relogin` is appended to that line.
-  - Launches on an expired login run one at a time per account, with or without `--account` (except `--version`). `codex` does not coordinate login renewal between processes, so launching two at once can leave the account needing a new login. The later launch waits up to 60 seconds for the login to be renewed and then selects again. If it is not renewed, a launch without `--account` stops with `no account available`, and one with `--account` prints the warning above and launches. The turn is recorded in `$XDG_STATE_HOME/codex-rotator/refresh-turns` and holds only a process number.
+  - Once an account's access token has expired, launches on that account run one at a time, with or without `--account` (except `--version`, and when the daemon's verdict is used). `codex` does not coordinate login renewal between processes, so launching two at once can leave the account needing a new login. The later launch prints `waiting for another launch to renew the login for <label>`, waits up to 60 seconds, and selects again once the login is renewed (usage is then read two or more times). If the earlier `codex` ends without renewing the login, the later launch takes the turn and launches. If the login is still expired and the turn cannot be taken, it does not launch and stops with `login renewal busy`. The turn is recorded in `$XDG_STATE_HOME/codex-rotator/refresh-turns`; it holds the process numbers of `codex-rotator` and `codex`, or `released` once given back. If `login renewal busy` continues while no `codex` is running on that account, check that this folder is writable, and if it is, delete the `<label>.<number>` files.
   - For each account read, one line `usage <label>: <word>` is printed. `<word>` is `ok` when the usage was read, otherwise a reason word (for example `access-token-expired`, `credentials-unavailable`, `unauthorized`).
   - For an account whose login has expired (`access-token-expired`, `unauthorized`) it suggests `run codex-rotator login --label <label> --relogin`; for an account whose credentials cannot be read (`credentials-unavailable`) it suggests `run codex-rotator remove --label <label>, then log in again with codex-rotator login`.
 
